@@ -317,6 +317,21 @@ impl TestWindow {
         }
     }
 
+    /// Reports a move to `bounds`, with the pointer now at `mouse_position` in the window.
+    #[cfg(test)]
+    pub(crate) fn simulate_move(&self, bounds: Bounds<Pixels>, mouse_position: Point<Pixels>) {
+        let callback = {
+            let mut state = self.0.lock();
+            state.bounds = bounds;
+            state.mouse_position = mouse_position;
+            state.moved_callback.take()
+        };
+        if let Some(mut callback) = callback {
+            callback();
+            self.0.lock().moved_callback = Some(callback);
+        }
+    }
+
     /// Moves the window to the display with the given ID.
     #[cfg(any(test, feature = "test-support"))]
     pub fn simulate_move_to_display(&self, display_id: DisplayId) {
