@@ -1,0 +1,1 @@
+gpui_platform_linux: Windows on Wayland keep updating while the mouse moves or scrolls fast. An app that needed longer for a mouse event than the mouse for the next one stopped drawing, and closed after a few seconds because the compositor disconnected it. An app that falls behind the mouse now gets the moves and the scrolling it had no time for as one event.

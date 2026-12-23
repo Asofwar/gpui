@@ -6,7 +6,8 @@ use crate::{
     Hitbox, HitboxBehavior, HitboxId, InspectorElementId, IntoElement, LayoutId, MouseButton,
     MouseDownEvent, MouseExitEvent, MouseMoveEvent, MouseUpEvent, Pixels, Point, SharedString,
     Size, TextAlign, TextOverflow, TextRun, TextStyle, TooltipId, TruncateFrom, WhiteSpace, Window,
-    WrapAffinity, WrappedLine, WrappedLineLayout, taffy::LeafMeasurement,
+    WrapAffinity, WrappedLine, WrappedLineLayout,
+    taffy::{LayoutRequest, LeafMeasurement},
 };
 use anyhow::Context as _;
 use gpui_util::ResultExt;
@@ -1224,7 +1225,7 @@ impl TextLayout {
         _: &mut App,
     ) -> LayoutId {
         window.request_keyed_measure(
-            &crate::Style::default(),
+            LayoutRequest::unstyled(),
             self.measurement_with_style(text, runs, text_style, window),
             TextMeasure::reuse_measurement,
             TextMeasure::measure,
@@ -1280,7 +1281,7 @@ impl TextLayout {
             .unwrap();
         element_state.placement = Some(TextPlacement {
             bounds,
-            align: window.text_style().text_align,
+            align: window.text_align(),
         });
     }
 
@@ -1999,12 +2000,15 @@ mod tests {
             let text = StyledText::new("AB");
             let layout = text.layout().clone();
             window.draw(origin, size(px(160.), px(100.)), |_, _| {
-                div()
-                    .flex()
-                    .flex_col()
-                    .w_full()
-                    .text_align(align)
-                    .child(text)
+                // The innermost alignment applies.
+                div().w_full().text_left().child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .w_full()
+                        .text_align(align)
+                        .child(div().text_size(px(16.)).child(text)),
+                )
             });
 
             let bounds = layout.bounds();

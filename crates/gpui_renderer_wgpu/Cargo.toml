@@ -79,3 +79,7 @@ harness = false
 [[bench]]
 name = "atlas_churn"
 harness = false
+
+[[bench]]
+name = "rasterize_glyphs"
+harness = false

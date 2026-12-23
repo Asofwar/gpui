@@ -182,15 +182,26 @@ impl TestClient {
             &self.connection(),
             &queue,
         );
+        client.finish_pointer_input();
     }
 
     /// Sends an event over the connection and lets the client handle it.
     pub(super) fn emit(&mut self, object: u32, opcode: u16, arguments: &[u32]) {
-        let arguments = arguments
-            .iter()
-            .flat_map(|argument| argument.to_ne_bytes())
-            .collect::<Vec<_>>();
-        send_event(&mut self.compositor, object, opcode.into(), &arguments).expect("event");
+        self.emit_together(&[(object, opcode, arguments.to_vec())]);
+    }
+
+    /// Like `emit`, for events that piled up while the client was busy. It reads up to 4096 bytes
+    /// in one turn of the event loop.
+    pub(super) fn emit_together(&mut self, events: &[(u32, u16, Vec<u32>)]) {
+        let mut messages = Vec::new();
+        for (object, opcode, arguments) in events {
+            let arguments = arguments
+                .iter()
+                .flat_map(|argument| argument.to_ne_bytes())
+                .collect::<Vec<_>>();
+            send_event(&mut messages, *object, (*opcode).into(), &arguments).expect("event");
+        }
+        self.compositor.write_all(&messages).expect("events");
         self.dispatch();
     }
 
@@ -297,7 +308,7 @@ fn read_word(socket: &mut UnixStream) -> io::Result<u32> {
 }
 
 fn send_event(
-    socket: &mut UnixStream,
+    socket: &mut impl io::Write,
     object: u32,
     opcode: u32,
     arguments: &[u8],

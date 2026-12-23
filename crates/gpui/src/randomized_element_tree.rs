@@ -16,6 +16,7 @@ use crate::{
     TextAlign, TextOverflow, UnderlineStyle, UniformListScrollHandle, WhiteSpace, Window, anchored,
     deferred, div, fill, list, point, px, relative, rems, size, uniform_list, util::FluentBuilder,
 };
+use accesskit::{Action, Role};
 use gpui_util::collections::{FxHashMap, FxHashSet};
 use rand::{Rng as _, SeedableRng as _, rngs::StdRng};
 use std::{
@@ -170,6 +171,7 @@ pub struct RandomizedElementTreeConfig {
     cached_views: bool,
     deferred_views: bool,
     hover_styles: bool,
+    accessibility_nodes: bool,
     paint: TreePaint,
 }
 
@@ -216,6 +218,7 @@ impl RandomizedElementTreeConfig {
             cached_views: false,
             deferred_views: false,
             hover_styles: false,
+            accessibility_nodes: false,
             paint: TreePaint::PathStress,
         }
     }
@@ -243,6 +246,13 @@ impl RandomizedElementTreeConfig {
     /// Off by default, so workloads that never move the pointer don't pay for them.
     pub fn with_hover_styles(mut self, hover_styles: bool) -> Self {
         self.hover_styles = hover_styles;
+        self
+    }
+
+    /// Gives every element with an ID a node in the accessibility tree, with a label and an
+    /// action. The window only builds the tree while assistive technology is connected.
+    pub fn with_accessibility_nodes(mut self, accessibility_nodes: bool) -> Self {
+        self.accessibility_nodes = accessibility_nodes;
         self
     }
 
@@ -1005,6 +1015,7 @@ impl RandomizedElementTree {
                 cached_views: config.cached_views,
                 deferred_views: config.deferred_views,
                 hover_styles: config.hover_styles,
+                accessibility_nodes: config.accessibility_nodes,
                 paint: config.paint,
                 id_generation: 0,
                 root_scope: 0,
@@ -1625,6 +1636,9 @@ impl Render for RandomizedElementTree {
         let content: AnyElement = match snapshot.render_options.root_scope {
             1 => div()
                 .id("randomized-root-scope-a")
+                .when(snapshot.render_options.accessibility_nodes, |element| {
+                    element.role(Role::Group)
+                })
                 .flex()
                 .when(root.vertical, |element| element.flex_col())
                 .when(root.wrap, |element| element.flex_wrap())
@@ -1694,6 +1708,7 @@ struct RenderOptions {
     cached_views: bool,
     deferred_views: bool,
     hover_styles: bool,
+    accessibility_nodes: bool,
     paint: TreePaint,
     id_generation: u64,
     root_scope: u8,
@@ -1745,6 +1760,9 @@ impl Render for RandomizedElementEntity {
         if let Some(focus) = &self.focus {
             div()
                 .id("primary-control")
+                .when(snapshot.render_options.accessibility_nodes, |element| {
+                    element.role(Role::Button)
+                })
                 .track_focus(focus)
                 .on_key_down(|event, window, cx| {
                     if event.keystroke.key == "tab" {
@@ -3245,7 +3263,18 @@ fn render_node_body(
                                 .w(px(popup.width))
                                 .h(px(popup.height))
                                 .bg(popup.color)
-                                .child(LABELS[popup.label % LABELS.len()]),
+                                .child(LABELS[popup.label % LABELS.len()])
+                                .map(|element| {
+                                    if options.accessibility_nodes {
+                                        element
+                                            .id("randomized-popup")
+                                            .role(Role::Dialog)
+                                            .aria_label(LABELS[popup.label % LABELS.len()])
+                                            .into_any_element()
+                                    } else {
+                                        element.into_any_element()
+                                    }
+                                }),
                         ),
                 )
                 .with_priority(popup.priority),
@@ -3351,6 +3380,13 @@ fn render_node_body(
         })
         .when(node.features.click_handler, |element| {
             element.cursor_pointer().on_click(|_event, _window, _cx| {})
+        })
+        .when(options.accessibility_nodes, |element| {
+            let roles = [Role::Group, Role::Button, Role::ListItem];
+            element
+                .role(roles[node.id as usize % roles.len()])
+                .aria_label(LABELS[style.label % LABELS.len()])
+                .on_a11y_action(Action::Increment, |_, _, _| {})
         })
         .into_any_element()
     } else {
@@ -3594,6 +3630,10 @@ mod tests {
         paths: Vec<crate::PaintedPath>,
         sprites: Vec<SpriteSnapshot>,
         element_ids: BTreeSet<u64>,
+        a11y: Option<(
+            accesskit::NodeId,
+            Vec<crate::window::a11y::A11yNodeSnapshot>,
+        )>,
     }
 
     impl SceneSnapshot {
@@ -3656,6 +3696,7 @@ mod tests {
                             .then_some(element_id & ((1 << ID_GENERATION_SHIFT) - 1))
                     })
                     .collect(),
+                a11y: window.a11y_snapshot(),
             }
         }
     }
@@ -4037,6 +4078,14 @@ mod tests {
         compare_frames(config, FrameDriver::WhenDirty, &mut rng, cx);
     }
 
+    #[gpui::test(iterations = 2)]
+    fn cached_accessible_controls_match_forced_refresh(mut rng: StdRng, cx: &mut TestAppContext) {
+        let config = RandomizedElementTreeConfig::controls(rng.random(), 128)
+            .with_cached_views(true)
+            .with_accessibility_nodes(true);
+        compare_frames(config, FrameDriver::WhenDirty, &mut rng, cx);
+    }
+
     /// Unlike the fixed histories, allow proptest to delete mutations and
     /// shrink the initial model when reducing a failure.
     #[gpui::property_test(config = ProptestConfig { cases: 4, ..Default::default() })]
@@ -4089,6 +4138,15 @@ mod tests {
     fn cached_frames_match_forced_refresh(mut rng: StdRng, cx: &mut TestAppContext) {
         let config = RandomizedElementTreeConfig::oracle(rng.random()).with_cached_views(true);
         compare_frames(config, FrameDriver::WhenDirty, &mut rng, cx);
+    }
+
+    #[gpui::test(iterations = 4)]
+    fn cached_accessible_updates_match_forced_refresh(mut rng: StdRng, cx: &mut TestAppContext) {
+        let config = RandomizedElementTreeConfig::oracle(rng.random())
+            .with_cached_views(true)
+            .with_hover_styles(false)
+            .with_accessibility_nodes(true);
+        compare_frames(config, FrameDriver::CachedUpdates, &mut rng, cx);
     }
 
     #[gpui::test(iterations = 2, seeds(29))]
@@ -4154,6 +4212,10 @@ mod tests {
                 RandomizedElementTree::new_with_config(config, cx)
             });
             let root = window.root(*cx).unwrap();
+            if config.accessibility_nodes {
+                crate::VisualTestContext::from_window(window.into(), cx)
+                    .simulate_accessibility_activation();
+            }
             (AnyWindowHandle::from(window), root)
         });
         use RandomizedElementTreeMutationKind::*;
@@ -4263,7 +4325,8 @@ mod tests {
                      first differing indices: quad {:?}, shadow {:?}, underline {:?}, path {:?}, \
                      sprite {:?}, hitbox {:?}, dispatch {:?}, tabs {:?}; focus {:?} vs {:?}, \
                      listeners {} vs {}; element IDs match: {}; cursors {:?}, \
-                     tooltips {:?}, input handlers {:?}, images {:?}",
+                     tooltips {:?}, input handlers {:?}, images {:?}; \
+                     accessibility trees match: {}",
                     actual.0.counts,
                     expected.0.counts,
                     first_diff(&actual.0.quads, &expected.0.quads),
@@ -4288,7 +4351,8 @@ mod tests {
                         &actual.0.frame.input_handlers,
                         &expected.0.frame.input_handlers,
                     ),
-                    first_diff(&actual.0.frame.images, &expected.0.frame.images)
+                    first_diff(&actual.0.frame.images, &expected.0.frame.images),
+                    actual.0.a11y == expected.0.a11y,
                 );
             }
         }

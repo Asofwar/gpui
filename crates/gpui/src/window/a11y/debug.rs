@@ -111,8 +111,8 @@ impl A11yDebug {
     }
 
     #[cfg(debug_assertions)]
-    pub(crate) fn capture_node_info(&mut self, node_info: &FxHashMap<NodeId, NodeDebugInfo>) {
-        self.last_node_info = node_info.clone();
+    pub(crate) fn capture_node_info(&mut self, node_info: FxHashMap<NodeId, NodeDebugInfo>) {
+        self.last_node_info = node_info;
     }
 
     /// Serialize the last tree update to a readable JSON string. Node ids are

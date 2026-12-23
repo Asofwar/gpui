@@ -260,6 +260,10 @@ async fn exercise_display(cx: &mut AsyncApp) {
         check_pointer(handle, &mut received, cx).await;
         #[cfg(feature = "x11")]
         check_pointer_grab(handle, &mut received, cx).await;
+        #[cfg(feature = "x11")]
+        check_frames_while_events_arrive(cx).await;
+        #[cfg(feature = "x11")]
+        check_events_after_slow_frame(cx).await;
         check_minimize_without_unmapping(cx).await;
         #[cfg(feature = "x11")]
         check_arrow_cursor(cx).await;
@@ -1178,6 +1182,189 @@ async fn check_pointer_grab(
     assert_eq!(hovered(cx), [true, false]);
 
     other
+        .update(cx, |_, window, _| window.remove_window())
+        .unwrap();
+}
+
+#[cfg(feature = "x11")]
+struct OnMove<F>(Rc<F>);
+
+#[cfg(feature = "x11")]
+impl<F: Fn(Pixels, &mut Window, &mut App) + 'static> Render for OnMove<F> {
+    fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+        let on_move = self.0.clone();
+        div()
+            .size_full()
+            .on_mouse_move(move |event, window, cx| on_move(event.position.x, window, cx))
+    }
+}
+
+#[cfg(feature = "x11")]
+fn count_frames(frames: Rc<Cell<usize>>, window: &mut Window) {
+    window.on_next_frame(move |window, _| {
+        frames.set(frames.get() + 1);
+        count_frames(frames, window);
+    });
+}
+
+// Two more events arrive while the app handles one, as with a mouse that is faster than the app.
+#[cfg(feature = "x11")]
+async fn check_frames_while_events_arrive(cx: &mut AsyncApp) {
+    use x11rb::{
+        protocol::xproto::{ClientMessageEvent, ConnectionExt as _, EventMask},
+        wrapper::ConnectionExt as _,
+    };
+
+    const FRAMES: usize = 12;
+    // Far more than the app has time for during these frames.
+    const EVENTS: usize = 20_000;
+    const LAST_X: i16 = 60;
+
+    let (connection, _) = x11rb::connect(None).unwrap();
+    let connection = Rc::new(connection);
+    let atom = |name: &[u8]| {
+        let cookie = connection.intern_atom(false, name).unwrap();
+        cookie.reply().unwrap().atom
+    };
+    let (protocols, delete_window) = (atom(b"WM_PROTOCOLS"), atom(b"WM_DELETE_WINDOW"));
+
+    // Moves can be skipped, requests to close the window can't.
+    for with_moves in [true, false] {
+        let id = Rc::new(Cell::new(x11rb::NONE));
+        let send_event = Rc::new({
+            let (connection, id) = (connection.clone(), id.clone());
+            move |x| {
+                if with_moves {
+                    connection
+                        .warp_pointer(x11rb::NONE, id.get(), 0, 0, 0, 0, x, 20)
+                        .unwrap();
+                } else {
+                    let data = [delete_window, 0, 0, 0, 0];
+                    let request = ClientMessageEvent::new(32, id.get(), protocols, data);
+                    connection
+                        .send_event(false, id.get(), EventMask::NO_EVENT, request)
+                        .unwrap();
+                }
+                connection.sync().unwrap();
+            }
+        });
+        let (send, result) = oneshot::channel();
+        let on_event = Rc::new({
+            let send_event = send_event.clone();
+            let (send, frames) = (Cell::new(Some(send)), Rc::new(Cell::new(0)));
+            let (events, events_until_last) = (Cell::new(0), Cell::new(None));
+            move |x: Pixels, window: &mut Window, cx: &mut App| {
+                if events.get() == 0 {
+                    count_frames(frames.clone(), window);
+                }
+                events.set(events.get() + 1);
+                cx.spawn(async |_| {}).detach();
+                if let Some(events_until_last) = events_until_last.get() {
+                    if x == px(LAST_X.into())
+                        && let Some(send) = send.take()
+                    {
+                        let late = events.get() - events_until_last;
+                        let _ = send.send((frames.get(), events_until_last, late));
+                    }
+                } else if frames.get() < FRAMES && events.get() < EVENTS {
+                    send_event(20);
+                    send_event(21);
+                } else {
+                    events_until_last.set(Some(events.get()));
+                    send_event(LAST_X);
+                }
+            }
+        });
+        let handle = open_window(cx, point(px(440.), px(40.)), {
+            let on_event = on_event.clone();
+            move |_| OnMove(on_event)
+        })
+        .await;
+        handle
+            .update(cx, |_, window, cx| {
+                window.on_window_should_close(cx, move |window, cx| {
+                    on_event(px(LAST_X.into()), window, cx);
+                    false
+                });
+            })
+            .unwrap();
+        id.set(x11_window(handle, cx).parse().unwrap());
+        send_event(20);
+        let (frames, events, late) = result.await.unwrap();
+        assert!(
+            frames >= FRAMES,
+            "only {frames} frames were drawn during {events} events"
+        );
+        if with_moves {
+            assert!(
+                late < events / 2,
+                "the last move came {late} moves late, after {events} others"
+            );
+        }
+        handle
+            .update(cx, |_, window, _| window.remove_window())
+            .unwrap();
+    }
+}
+
+// Events that waited for a slow frame are handled before the next one, although they take longer than
+// the interval between frames.
+#[cfg(feature = "x11")]
+async fn check_events_after_slow_frame(cx: &mut AsyncApp) {
+    use x11rb::{
+        protocol::xproto::{ClientMessageEvent, ConnectionExt as _, EventMask},
+        wrapper::ConnectionExt as _,
+    };
+
+    const REQUESTS: usize = 10;
+
+    let (connection, _) = x11rb::connect(None).unwrap();
+    let atom = |name: &[u8]| {
+        let cookie = connection.intern_atom(false, name).unwrap();
+        cookie.reply().unwrap().atom
+    };
+    let (protocols, delete_window) = (atom(b"WM_PROTOCOLS"), atom(b"WM_DELETE_WINDOW"));
+    let renders = Rc::new(Cell::new(0));
+    let handle = open_window(cx, point(px(440.), px(40.)), {
+        let renders = renders.clone();
+        move |_| CountRenders(renders)
+    })
+    .await;
+    let id = x11_window(handle, cx).parse().unwrap();
+    let (send, result) = oneshot::channel();
+    handle
+        .update(cx, |_, window, cx| {
+            let frames = Rc::new(Cell::new(0));
+            let (requests, send) = (Cell::new(0), Cell::new(Some(send)));
+            window.on_window_should_close(cx, {
+                let frames = frames.clone();
+                move |_, _| {
+                    std::thread::sleep(Duration::from_millis(3));
+                    requests.set(requests.get() + 1);
+                    if requests.get() == REQUESTS
+                        && let Some(send) = send.take()
+                    {
+                        let _ = send.send(frames.get());
+                    }
+                    false
+                }
+            });
+            window.on_next_frame(move |window, _| {
+                let data = [delete_window, 0, 0, 0, 0];
+                let request = ClientMessageEvent::new(32, id, protocols, data);
+                for _ in 0..REQUESTS {
+                    connection
+                        .send_event(false, id, EventMask::NO_EVENT, request)
+                        .unwrap();
+                }
+                connection.sync().unwrap();
+                std::thread::sleep(Duration::from_millis(150));
+                count_frames(frames, window);
+            });
+        })
+        .unwrap();
+    assert_eq!(result.await.unwrap(), 0, "frames before the last request");
+    handle
         .update(cx, |_, window, _| window.remove_window())
         .unwrap();
 }

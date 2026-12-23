@@ -11,7 +11,7 @@ use crate::{
 use gpui_util::collections::FxHashMap;
 use slotmap::{DefaultKey, KeyData, SecondaryMap};
 use smallvec::SmallVec;
-use std::{any::Any, fmt::Debug, ops::Range};
+use std::{any::Any, fmt::Debug, ops::Range, sync::LazyLock};
 use taffy::{
     ResolveOrZero as _, TaffyTree, TraversePartialTree as _,
     geometry::{Point as TaffyPoint, Rect as TaffyRect, Size as TaffySize},
@@ -170,8 +170,9 @@ struct AbsoluteLayout {
 /// Layout nodes requested by elements under one element ID path, in request order.
 ///
 /// Elements without IDs are distinguished only by their order within the nearest ancestor
-/// with one. Which node a request reuses only affects how much of Taffy's cache survives:
-/// a reused node's style, children and measure function are always brought up to date.
+/// with one, or within their row of a list. Which node a request reuses only affects how much
+/// of Taffy's cache survives: a reused node's style, children and measure function are always
+/// brought up to date.
 #[derive(Default)]
 struct LayoutScope {
     /// How many of `nodes` were requested in `frame`.
@@ -191,8 +192,13 @@ impl CachedNode {
     const IS_REPLACED: u8 = 1 << 0;
     const FRACTIONAL_X: u8 = 1 << 1;
     const FRACTIONAL_Y: u8 = 1 << 2;
+    /// The node has the default style and no other, so it needn't be compared with a request for it.
+    const UNSTYLED: u8 = 1 << 3;
 
     fn flags_for(request: LayoutRequest<'_>) -> u8 {
+        if request.is_unstyled() {
+            return Self::UNSTYLED;
+        }
         let mut flags = 0;
         if request.is_replaced {
             flags |= Self::IS_REPLACED;
@@ -204,6 +210,10 @@ impl CachedNode {
             flags |= Self::FRACTIONAL_Y;
         }
         flags
+    }
+
+    fn is_unstyled(&self) -> bool {
+        self.flags & Self::UNSTYLED != 0
     }
 
     fn is_replaced(&self) -> bool {
@@ -533,8 +543,11 @@ impl TaffyLayoutEngine {
                 "layout node requested twice in one frame"
             );
             let old_is_replaced = node.is_replaced();
+            let was_unstyled = node.is_unstyled();
             node.flags = CachedNode::flags_for(style);
-            if !taffy_style_matches(
+            if was_unstyled && node.is_unstyled() {
+                // Neither the rem size nor the scale factor changes the default style.
+            } else if !taffy_style_matches(
                 taffy.style(id).expect(EXPECT_MESSAGE),
                 style,
                 wraps_fractions,
@@ -617,6 +630,7 @@ impl TaffyLayoutEngine {
             style.size.height = taffy::style::Dimension::length(height.max(0.0));
         }
         self.taffy.set_style(id.0, style).expect(EXPECT_MESSAGE);
+        self.cache.nodes[node_key(id.0)].flags &= !CachedNode::UNSTYLED;
     }
 
     // Used to understand performance
@@ -1268,6 +1282,22 @@ pub(crate) struct LayoutRequest<'a> {
     pub sides_follow_ratio: bool,
 }
 
+static DEFAULT_STYLE: LazyLock<Style> = LazyLock::new(Style::default);
+
+impl LayoutRequest<'static> {
+    /// Requests the default style. A node that has it already is found to match without comparing
+    /// each field, unlike with `&Style::default()`.
+    pub(crate) fn unstyled() -> Self {
+        Self::from(&*DEFAULT_STYLE)
+    }
+}
+
+impl LayoutRequest<'_> {
+    fn is_unstyled(&self) -> bool {
+        std::ptr::eq(self.style, &*DEFAULT_STYLE) && !self.is_replaced && !self.sides_follow_ratio
+    }
+}
+
 impl<'a> From<&'a Style> for LayoutRequest<'a> {
     fn from(style: &'a Style) -> Self {
         Self {
@@ -1726,15 +1756,17 @@ mod tests {
     use super::*;
     use crate::{
         AnyElement, AnyWindowHandle, AppContext as _, Context, Element, ElementId, GlobalElementId,
-        InspectorElementId, InteractiveElement as _, IntoElement, ParentElement as _, Render,
-        Styled as _, StyledText, TestAppContext, TextAlign, TextLayout, container_query, div,
+        InspectorElementId, InteractiveElement as _, IntoElement, ListAlignment, ListOffset,
+        ListState, ParentElement as _, Render, RenderOnce, Styled as _, StyledText, TestAppContext,
+        TextAlign, TextLayout, UniformListScrollHandle, ViewElement, container_query, div, list,
         point, px,
         randomized_element_tree::{RandomizedElementTree, RandomizedElementTreeConfig},
-        relative, rems,
+        relative, rems, uniform_list,
     };
     use proptest::prelude::*;
     use std::{
         cell::{Cell, RefCell},
+        ops::Range,
         rc::Rc,
     };
 
@@ -2084,6 +2116,181 @@ mod tests {
             [false, false, true, false, true],
             "measurements per frame: {measurements:?}"
         );
+    }
+
+    #[crate::test]
+    fn list_rows_without_ids_are_measured_once_while_they_scroll(cx: &mut TestAppContext) {
+        struct Component(AnyElement);
+
+        impl RenderOnce for Component {
+            fn render(self, _: &mut Window, _: &mut App) -> impl IntoElement {
+                self.0
+            }
+        }
+
+        assert_rows_are_measured_once(cx, |leaf| leaf.into_any_element());
+        assert_rows_are_measured_once(cx, |leaf| {
+            ViewElement::new(Component(leaf.into_any_element())).into_any_element()
+        });
+        // These contents are laid out while their row is prepainted.
+        assert_rows_are_measured_once(cx, |leaf| {
+            let contents = container_query(move |_, _, _| leaf).h(px(20.));
+            ViewElement::new(Component(contents.into_any_element())).into_any_element()
+        });
+    }
+
+    fn assert_rows_are_measured_once(
+        cx: &mut TestAppContext,
+        contents: fn(MeasuredLeaf) -> AnyElement,
+    ) {
+        let counter = Rc::new(Cell::new(0));
+        let row = {
+            let counter = counter.clone();
+            move |index: usize| {
+                let size = size(px(10. + index as f32), px(20.));
+                div()
+                    .debug_selector(move || format!("row-{index}"))
+                    .child(contents(MeasuredLeaf::with_counter(size, counter.clone())))
+            }
+        };
+        let handle = UniformListScrollHandle::new();
+        let state = ListState::new(100, ListAlignment::Top, px(0.));
+        let uniform = |scrolled: f32| {
+            let (row, handle) = (row.clone(), handle.clone());
+            frame(move |_| {
+                handle
+                    .0
+                    .borrow()
+                    .base_handle
+                    .set_offset(point(px(0.), px(-scrolled)));
+                let row = row.clone();
+                let rows = move |range: Range<usize>, _: &mut _, _: &mut _| {
+                    range.map(&row).collect::<Vec<_>>()
+                };
+                div()
+                    .h(px(100.))
+                    .child(
+                        uniform_list("rows", 100, rows)
+                            .size_full()
+                            .track_scroll(&handle),
+                    )
+                    .into_any_element()
+            })
+        };
+        let variable = |scrolled: f32| {
+            let (row, state) = (row.clone(), state.clone());
+            frame(move |_| {
+                state.scroll_to(ListOffset {
+                    item_ix: (scrolled / 20.) as usize,
+                    offset_in_item: px(scrolled % 20.),
+                });
+                let row = row.clone();
+                div()
+                    .h(px(100.))
+                    .child(list(state.clone(), move |ix, _, _| row(ix).into_any()).size_full())
+                    .into_any_element()
+            })
+        };
+        // Each frame shows five rows, or six when the first one is cut off.
+        let offsets = [200., 200., 210., 220., 260., 250., 240., 600.];
+        let entering = [0, 0, 1, 0, 2, 1, 0, 5];
+        for frames in [offsets.map(uniform), offsets.map(variable)] {
+            let measurements = assert_frames_match_uncached_with(
+                cx,
+                frames.into(),
+                |_| counter.set(0),
+                |_| counter.get(),
+            );
+            let measured = measurements.iter().map(|[count, _]| *count);
+            let measured = measured.collect::<Vec<_>>();
+            assert_eq!(
+                measured, entering,
+                "measurements per frame: {measurements:?}"
+            );
+        }
+    }
+
+    #[crate::test]
+    fn list_rows_with_ids_are_measured_once_when_rows_are_added_above(cx: &mut TestAppContext) {
+        let counter = Rc::new(Cell::new(0));
+        let rows = |first: usize| {
+            let counter = counter.clone();
+            frame(move |_| {
+                let counter = counter.clone();
+                let state = ListState::new(100, ListAlignment::Top, px(0.));
+                let row = move |index, _: &mut _, _: &mut _| {
+                    let key: usize = first + index;
+                    let size = size(px(10. + key as f32), px(20.));
+                    div()
+                        .id(key)
+                        .debug_selector(move || format!("row-{key}"))
+                        .child(MeasuredLeaf::with_counter(size, counter.clone()))
+                        .into_any_element()
+                };
+                div()
+                    .h(px(100.))
+                    .child(list(state, row).size_full())
+                    .into_any_element()
+            })
+        };
+        let measurements = assert_frames_match_uncached_with(
+            cx,
+            vec![rows(50), rows(50), rows(49), rows(47)],
+            |_| counter.set(0),
+            |_| counter.get(),
+        );
+        let measured = measurements.iter().map(|[count, _]| *count);
+        assert_eq!(measured.collect::<Vec<_>>(), [0, 0, 1, 2]);
+    }
+
+    #[crate::test]
+    fn text_and_a_styled_element_take_turns(cx: &mut TestAppContext) {
+        let with_child = |child: fn() -> AnyElement| {
+            frame(move |_| {
+                div()
+                    .flex()
+                    .child(child())
+                    .child(div().size(px(5.)).debug_selector(|| "after".into()))
+                    .into_any_element()
+            })
+        };
+        let text = || with_child(|| "text".into_any_element());
+        let styled = || {
+            with_child(|| {
+                div()
+                    .size(px(30.))
+                    .debug_selector(|| "styled".into())
+                    .into_any_element()
+            })
+        };
+        assert_frames_match_uncached(cx, vec![text(), text(), styled(), text(), text()]);
+    }
+
+    #[crate::test]
+    fn text_as_the_window_root_follows_the_window_size(cx: &mut TestAppContext) {
+        struct Root(Rc<RefCell<TextLayout>>);
+
+        impl Render for Root {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                let text = StyledText::new("text");
+                self.0.replace(text.layout().clone());
+                text
+            }
+        }
+
+        let layout = Rc::new(RefCell::new(StyledText::new("").layout().clone()));
+        let (_, cx) = cx.add_window_view({
+            let layout = layout.clone();
+            move |_, _| Root(layout)
+        });
+        for window_size in [size(px(300.), px(200.)), size(px(120.), px(80.))] {
+            cx.simulate_resize(window_size);
+            cx.update(|window, cx| {
+                window.refresh();
+                window.draw(cx).clear(cx);
+            });
+            assert_eq!(layout.borrow().bounds().size, window_size);
+        }
     }
 
     #[crate::test]

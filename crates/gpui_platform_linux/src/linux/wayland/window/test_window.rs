@@ -84,6 +84,13 @@ impl WaylandWindow {
             frame_ping,
         })
     }
+
+    /// Asks the compositor for the next frame, as after drawing one, and returns the callback.
+    pub(in crate::linux::wayland) fn request_frame(&self) -> wl_callback::WlCallback {
+        let state = self.0.state.borrow();
+        self.0.frame_loop.set(FrameLoop::AwaitingCallback);
+        state.surface.frame(&state.globals.qh, state.surface.id())
+    }
 }
 
 #[test]

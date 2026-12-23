@@ -175,6 +175,15 @@ impl TestWindow {
         }
     }
 
+    #[cfg(test)]
+    pub(crate) fn simulate_accessibility_deactivation(&self) {
+        let callbacks = self.0.lock().a11y_callbacks.take();
+        if let Some(callbacks) = callbacks {
+            (callbacks.deactivation)();
+            self.0.lock().a11y_callbacks = Some(callbacks);
+        }
+    }
+
     pub(crate) fn new(
         handle: AnyWindowHandle,
         params: WindowParams,
@@ -314,6 +323,21 @@ impl TestWindow {
         if let Some(mut callback) = callback {
             callback(visibility);
             self.0.lock().visibility_callback = Some(callback);
+        }
+    }
+
+    /// Reports a move to `bounds`, with the pointer now at `mouse_position` in the window.
+    #[cfg(test)]
+    pub(crate) fn simulate_move(&self, bounds: Bounds<Pixels>, mouse_position: Point<Pixels>) {
+        let callback = {
+            let mut state = self.0.lock();
+            state.bounds = bounds;
+            state.mouse_position = mouse_position;
+            state.moved_callback.take()
+        };
+        if let Some(mut callback) = callback {
+            callback();
+            self.0.lock().moved_callback = Some(callback);
         }
     }
 

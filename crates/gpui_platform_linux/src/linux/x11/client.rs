@@ -15,7 +15,8 @@ use log::Level;
 use smallvec::SmallVec;
 use std::{
     cell::{RefCell, RefMut},
-    collections::BTreeMap,
+    collections::{BTreeMap, VecDeque},
+    mem,
     ops::{Deref, Range},
     path::PathBuf,
     rc::{Rc, Weak},
@@ -70,6 +71,16 @@ use gpui::{
     Size, TouchPhase, WindowButtonLayout, WindowParams, WindowVisibility, point, px, size,
 };
 use gpui_renderer_wgpu::{CompositorGpuHint, GpuContext};
+
+/// How long the waiting events are handled before frames, timers and tasks get their turn. After a
+/// frame that took longer, events get as much time as the frame, so that slow frames don't hold them
+/// back.
+const MIN_EVENT_TIME: Duration = Duration::from_millis(2);
+
+/// How long each of the pointer moves that wait in a row is handled. After that, only the last one
+/// is, so that an app that is slower than the mouse doesn't fall further behind. An app that keeps up
+/// gets the whole path of the pointer, even if a slow frame held it up.
+const MAX_MOVE_TIME: Duration = Duration::from_millis(2);
 
 /// Value for DeviceId parameters which selects all devices.
 pub(crate) const XINPUT_ALL_DEVICES: xinput::DeviceId = 0;
@@ -234,6 +245,14 @@ pub(crate) struct X11ClientState {
     /// Long-lived sources this client registered on the loop, removed when its
     /// [`X11Connection`] drops.
     registrations: Vec<RegistrationToken>,
+    /// Events that were read but not handled yet. The next turn of the loop starts with them.
+    waiting_events: VecDeque<Event>,
+    /// Windows with content that the server lost, to refresh after `waiting_events`.
+    exposed_windows: FxHashSet<xproto::Window>,
+    /// Wakes the loop for what was read, which is no longer in the connection's socket.
+    waiting_events_ping: calloop::ping::Ping,
+    /// How long the frames since the last events took.
+    frame_time: Duration,
     /// The environment this connection was made in, without its activation token.
     graphical_environment: GraphicalEnvironment,
 
@@ -599,11 +618,17 @@ impl X11Connection {
             None
         };
 
+        let (waiting_events_ping, waiting_events_source) =
+            calloop::ping::make_ping().context("failed to create X11 event ping")?;
         let background_executor = common.borrow().foreground_executor.background_executor();
         let connection = X11Connection(X11Client(Rc::new_cyclic(|this| {
             RefCell::new(X11ClientState {
                 this: X11ClientStatePtr(this.clone()),
                 registrations: Vec::new(),
+                waiting_events: VecDeque::new(),
+                exposed_windows: FxHashSet::default(),
+                waiting_events_ping,
+                frame_time: Duration::ZERO,
                 graphical_environment: GraphicalEnvironment {
                     activation_token: None,
                     ..environment.clone()
@@ -660,7 +685,7 @@ impl X11Connection {
             })
         })));
         // From here on, `Drop` removes whatever was registered if a later step fails.
-        connection.register_sources(&handle, background_executor)?;
+        connection.register_sources(&handle, waiting_events_source, background_executor)?;
         let xcb_connection = connection.0.0.borrow().xcb_connection.clone();
         xcb_flush(&xcb_connection);
         Ok(connection)
@@ -674,6 +699,7 @@ impl X11Client {
     fn register_sources(
         &self,
         handle: &LoopHandle<'static, ()>,
+        waiting_events_source: calloop::ping::PingSource,
         background_executor: gpui::BackgroundExecutor,
     ) -> anyhow::Result<()> {
         let this = self.0.borrow().this.clone();
@@ -700,6 +726,19 @@ impl X11Client {
                 },
             )
             .map_err(|err| anyhow!("Failed to initialize X11 event source: {err:?}"))?;
+        self.0.borrow_mut().registrations.push(token);
+
+        let token = handle
+            .insert_source(waiting_events_source, {
+                let this = this.clone();
+                let xcb_connection = xcb_connection.clone();
+                move |(), _, _| {
+                    if let Some(client) = this.get_client() {
+                        client.process_x11_events(&xcb_connection).log_err();
+                    }
+                }
+            })
+            .map_err(|err| anyhow!("Failed to initialize waiting X11 event source: {err:?}"))?;
         self.0.borrow_mut().registrations.push(token);
 
         let token = handle
@@ -763,11 +802,11 @@ impl X11Client {
             .map_err(|err| anyhow!("Failed to initialize XDP event source: {err:?}"))?;
         self.0.borrow_mut().registrations.push(token);
 
-        // Runnables' requests can read events into xcb's queue, where they don't wake the loop.
+        // Handling the events here could start more runnables, which would keep the loop in this turn.
         let common = self.0.borrow().common.clone();
         common.borrow_mut().after_runnable = Some(Rc::new(move || {
             if let Some(client) = this.get_client() {
-                client.process_x11_events(&xcb_connection).log_err();
+                client.wake_for_events(&xcb_connection).log_err();
             }
         }));
         Ok(())
@@ -781,159 +820,192 @@ impl X11Client {
         self.0.borrow().graphical_environment.clone()
     }
 
-    fn process_x11_events(&self, xcb_connection: &XCBConnection) -> Result<(), EventHandlerError> {
+    /// Reads the events that have arrived into `waiting_events`.
+    fn read_events(&self, xcb_connection: &XCBConnection) -> Result<(), EventHandlerError> {
+        let mut state = self.0.borrow_mut();
+        let X11ClientState {
+            waiting_events: events,
+            exposed_windows,
+            ..
+        } = &mut *state;
+
+        let mut last_key_release = None;
+
+        // event handlers for new keyboard / remapping refresh the state without using event
+        // details, this deduplicates them.
+        let mut last_keymap_change_event: Option<Event> = None;
+
         loop {
-            let mut events = Vec::new();
-            let mut windows_to_refresh = FxHashSet::default();
+            let event = match xcb_connection.poll_for_event() {
+                Ok(Some(event)) => event,
+                Ok(None) => break,
+                Err(err @ ConnectionError::IoError(..)) => {
+                    return Err(EventHandlerError::from(err));
+                }
+                Err(err) => {
+                    let err = handle_connection_error(err);
+                    log::warn!("error while polling for X11 events: {err:?}");
+                    break;
+                }
+            };
+            match event {
+                Event::Expose(expose_event) => {
+                    exposed_windows.insert(expose_event.window);
+                }
+                Event::KeyRelease(_) => {
+                    // Only the latest release can pair with the next press for auto-repeat.
+                    if let Some(release_event) = last_key_release.replace(event) {
+                        events.push_back(release_event);
+                    }
+                    if let Some(last_keymap_change_event) = last_keymap_change_event.take() {
+                        events.push_back(last_keymap_change_event);
+                    }
+                }
+                Event::KeyPress(key_press) => {
+                    if let Some(last_keymap_change_event) = last_keymap_change_event.take() {
+                        if let Some(last_key_release) = last_key_release.take() {
+                            events.push_back(last_key_release);
+                        }
+                        events.push_back(last_keymap_change_event);
+                    }
 
-            let mut last_key_release = None;
-
-            // event handlers for new keyboard / remapping refresh the state without using event
-            // details, this deduplicates them.
-            let mut last_keymap_change_event: Option<Event> = None;
-
-            loop {
-                match xcb_connection.poll_for_event() {
-                    Ok(Some(event)) => {
-                        match event {
-                            Event::Expose(expose_event) => {
-                                windows_to_refresh.insert(expose_event.window);
-                            }
-                            Event::KeyRelease(_) => {
-                                // Only the latest release can pair with the next press for auto-repeat.
-                                if let Some(release_event) = last_key_release.replace(event) {
-                                    events.push(release_event);
-                                }
-                                if let Some(last_keymap_change_event) =
-                                    last_keymap_change_event.take()
-                                {
-                                    events.push(last_keymap_change_event);
-                                }
-                            }
-                            Event::KeyPress(key_press) => {
-                                if let Some(last_keymap_change_event) =
-                                    last_keymap_change_event.take()
-                                {
-                                    if let Some(last_key_release) = last_key_release.take() {
-                                        events.push(last_key_release);
-                                    }
-                                    events.push(last_keymap_change_event);
-                                }
-
-                                if let Some(Event::KeyRelease(key_release)) =
-                                    last_key_release.take()
-                                {
-                                    // We ignore that last KeyRelease if it's too close to this KeyPress,
-                                    // suggesting that it's auto-generated by X11 as a key-repeat event.
-                                    if key_release.detail != key_press.detail
-                                        || key_press.time.saturating_sub(key_release.time) > 20
-                                    {
-                                        events.push(Event::KeyRelease(key_release));
-                                    }
-                                }
-                                events.push(Event::KeyPress(key_press));
-                            }
-                            Event::XkbNewKeyboardNotify(_) | Event::XkbMapNotify(_) => {
-                                if let Some(release_event) = last_key_release.take() {
-                                    events.push(release_event);
-                                }
-                                last_keymap_change_event = Some(event);
-                            }
-                            _ => {
-                                if let Some(release_event) = last_key_release.take() {
-                                    events.push(release_event);
-                                }
-                                events.push(event);
-                            }
+                    if let Some(Event::KeyRelease(key_release)) = last_key_release.take() {
+                        // We ignore that last KeyRelease if it's too close to this KeyPress,
+                        // suggesting that it's auto-generated by X11 as a key-repeat event.
+                        if key_release.detail != key_press.detail
+                            || key_press.time.saturating_sub(key_release.time) > 20
+                        {
+                            events.push_back(Event::KeyRelease(key_release));
                         }
                     }
-                    Ok(None) => {
-                        break;
-                    }
-                    Err(err @ ConnectionError::IoError(..)) => {
-                        return Err(EventHandlerError::from(err));
-                    }
-                    Err(err) => {
-                        let err = handle_connection_error(err);
-                        log::warn!("error while polling for X11 events: {err:?}");
-                        break;
-                    }
+                    events.push_back(Event::KeyPress(key_press));
                 }
-            }
-
-            if let Some(release_event) = last_key_release.take() {
-                events.push(release_event);
-            }
-            if let Some(keymap_change_event) = last_keymap_change_event.take() {
-                events.push(keymap_change_event);
-            }
-
-            if events.is_empty() && windows_to_refresh.is_empty() {
-                break;
-            }
-
-            for event in events.into_iter() {
-                let mut state = self.0.borrow_mut();
-                if !state.has_xim() {
-                    drop(state);
-                    self.handle_event(event);
-                    continue;
-                }
-
-                let Some((mut ximc, mut xim_handler)) = state.take_xim() else {
-                    continue;
-                };
-                let xim_connected = xim_handler.connected;
-                drop(state);
-
-                let xim_filtered = ximc.filter_event(&event, &mut xim_handler);
-                let xim_callback_event = xim_handler.last_callback_event.take();
-
-                let mut state = self.0.borrow_mut();
-                state.restore_xim(ximc, xim_handler);
-                drop(state);
-
-                if let Some(event) = xim_callback_event {
-                    self.handle_xim_callback_event(event);
-                }
-
-                match xim_filtered {
-                    Ok(handled) => {
-                        if handled {
-                            continue;
-                        }
-                        if xim_connected {
-                            self.xim_handle_event(event);
-                        } else {
-                            self.handle_event(event);
-                        }
+                Event::XkbNewKeyboardNotify(_) | Event::XkbMapNotify(_) => {
+                    if let Some(release_event) = last_key_release.take() {
+                        events.push_back(release_event);
                     }
-                    Err(err) => {
-                        // this might happen when xim server crashes on one of the events
-                        // we do lose 1-2 keys when crash happens since there is no reliable way to get that info
-                        // luckily, x11 sends us window not found error when xim server crashes upon further key press
-                        // hence we fall back to handle_event
-                        log::error!("XIMClientError: {}", err);
-                        let mut state = self.0.borrow_mut();
-                        state.take_xim();
-                        drop(state);
-                        self.handle_event(event);
-                    }
+                    last_keymap_change_event = Some(event);
                 }
-            }
-
-            for x_window in windows_to_refresh {
-                if let Some(window) = self.get_window(x_window) {
-                    window.refresh(RequestFrameOptions {
-                        require_presentation: true,
-                        force_render: false,
-                        signal_at: PlatformFrameSignal::capture(Instant::now),
-                        signal_source: FrameRequestSource::NativeCallback,
-                    });
+                _ => {
+                    if let Some(release_event) = last_key_release.take() {
+                        events.push_back(release_event);
+                    }
+                    events.push_back(event);
                 }
             }
         }
+
+        events.extend(last_key_release);
+        events.extend(last_keymap_change_event);
         Ok(())
+    }
+
+    /// Lets the next turn of the loop handle the events that have arrived. Code that waits for a reply
+    /// also reads the events before it, which then no longer wake the loop.
+    fn wake_for_events(&self, xcb_connection: &XCBConnection) -> Result<(), EventHandlerError> {
+        self.read_events(xcb_connection)?;
+        let state = self.0.borrow();
+        if !state.waiting_events.is_empty() || !state.exposed_windows.is_empty() {
+            state.waiting_events_ping.ping();
+        }
+        Ok(())
+    }
+
+    /// Handles the events that are waiting, for a limited time. The rest and those that arrive
+    /// meanwhile are left to the next turn of the loop. Otherwise a mouse that moves faster than the
+    /// app handles its moves would hold back frames, timers and tasks until it stops.
+    fn process_x11_events(&self, xcb_connection: &XCBConnection) -> Result<(), EventHandlerError> {
+        self.read_events(xcb_connection)?;
+        let mut state = self.0.borrow_mut();
+        let mut events = mem::take(&mut state.waiting_events);
+        let exposed_windows = mem::take(&mut state.exposed_windows);
+        if events.is_empty() && exposed_windows.is_empty() {
+            return Ok(());
+        }
+        let event_time = MIN_EVENT_TIME.max(mem::take(&mut state.frame_time));
+        drop(state);
+
+        let started = Instant::now();
+        let mut moving_since = None;
+        while let Some(event) = events.pop_front() {
+            if let Event::XinputMotion(motion) = &event {
+                let moving_since = moving_since.get_or_insert_with(Instant::now);
+                if moving_since.elapsed() >= MAX_MOVE_TIME
+                    && let Some(Event::XinputMotion(next)) = events.front()
+                    && is_superseded(motion, next, &self.0.borrow().pointer_device_states)
+                {
+                    continue;
+                }
+            } else {
+                moving_since = None;
+            }
+            if started.elapsed() >= event_time {
+                events.push_front(event);
+                self.0.borrow_mut().waiting_events = events;
+                break;
+            }
+
+            let mut state = self.0.borrow_mut();
+            if !state.has_xim() {
+                drop(state);
+                self.handle_event(event);
+                continue;
+            }
+
+            let Some((mut ximc, mut xim_handler)) = state.take_xim() else {
+                continue;
+            };
+            let xim_connected = xim_handler.connected;
+            drop(state);
+
+            let xim_filtered = ximc.filter_event(&event, &mut xim_handler);
+            let xim_callback_event = xim_handler.last_callback_event.take();
+
+            let mut state = self.0.borrow_mut();
+            state.restore_xim(ximc, xim_handler);
+            drop(state);
+
+            if let Some(event) = xim_callback_event {
+                self.handle_xim_callback_event(event);
+            }
+
+            match xim_filtered {
+                Ok(handled) => {
+                    if handled {
+                        continue;
+                    }
+                    if xim_connected {
+                        self.xim_handle_event(event);
+                    } else {
+                        self.handle_event(event);
+                    }
+                }
+                Err(err) => {
+                    // this might happen when xim server crashes on one of the events
+                    // we do lose 1-2 keys when crash happens since there is no reliable way to get that info
+                    // luckily, x11 sends us window not found error when xim server crashes upon further key press
+                    // hence we fall back to handle_event
+                    log::error!("XIMClientError: {}", err);
+                    let mut state = self.0.borrow_mut();
+                    state.take_xim();
+                    drop(state);
+                    self.handle_event(event);
+                }
+            }
+        }
+
+        for x_window in exposed_windows {
+            if let Some(window) = self.get_window(x_window) {
+                window.refresh(RequestFrameOptions {
+                    require_presentation: true,
+                    force_render: false,
+                    signal_at: PlatformFrameSignal::capture(Instant::now),
+                    signal_source: FrameRequestSource::NativeCallback,
+                });
+            }
+        }
+
+        self.wake_for_events(xcb_connection)
     }
 
     pub(crate) fn enable_ime(&self) {
@@ -1650,7 +1722,7 @@ impl X11Client {
                 state.modifiers = modifiers;
                 drop(state);
 
-                if event.valuator_mask[0] & 3 != 0 {
+                if has_position(&event) {
                     window.handle_input(PlatformInput::MouseMove(gpui::MouseMoveEvent {
                         position,
                         pressed_button,
@@ -2593,16 +2665,18 @@ impl X11ClientState {
                         if let Some(window) = state.windows.get_mut(&x_window) {
                             let window = window.window.clone();
                             drop(state);
+                            let started = Instant::now();
                             window.refresh(RequestFrameOptions {
                                 require_presentation: false,
                                 force_render: false,
                                 signal_at: PlatformFrameSignal::capture(|| instant),
                                 signal_source: FrameRequestSource::LocalSchedule,
                             });
+                            client.0.borrow_mut().frame_time += started.elapsed();
                         }
                         xcb_connection
                     };
-                    client.process_x11_events(&xcb_connection).log_err();
+                    client.wake_for_events(&xcb_connection).log_err();
 
                     // Take into account that some frames have been skipped
                     let now = Instant::now();
@@ -2803,6 +2877,29 @@ fn handle_visibility_changed(mut state: RefMut<'_, X11ClientState>, x_window: xp
     drop(state);
     window.set_mapped(is_mapped);
     window.set_visibility(visibility);
+}
+
+/// Whether `next` makes `motion` obsolete, because it moves the same pointer on in the same window.
+/// Motion that scrolls always counts.
+fn is_superseded(
+    motion: &xinput::MotionEvent,
+    next: &xinput::MotionEvent,
+    pointer_device_states: &BTreeMap<xinput::DeviceId, PointerDeviceState>,
+) -> bool {
+    let scrolls = pointer_device_states
+        .get(&motion.sourceid)
+        .is_some_and(|pointer| {
+            [&pointer.horizontal, &pointer.vertical]
+                .into_iter()
+                .filter_map(|axis| axis.valuator_number)
+                .any(|axis| get_valuator_axis_index(&motion.valuator_mask, axis).is_some())
+        });
+    motion.event == next.event && motion.deviceid == next.deviceid && !scrolls && has_position(next)
+}
+
+/// Whether the event has a value for the x or y axis, which are the first two valuators.
+fn has_position(event: &xinput::MotionEvent) -> bool {
+    event.valuator_mask[0] & 3 != 0
 }
 
 fn pinch_end_phase(flags: xinput::GesturePinchEventFlags) -> gpui::TouchPhase {
@@ -3543,6 +3640,51 @@ mod tests {
             pinch_end_phase(xinput::GesturePinchEventFlags::default()),
             gpui::TouchPhase::Ended
         );
+    }
+
+    #[test]
+    fn only_a_move_without_scrolling_is_superseded_by_the_next_one() {
+        const MOUSE: xinput::DeviceId = 6;
+        const PEN: xinput::DeviceId = 7;
+        let scroll_axis = |number| ScrollAxisState {
+            valuator_number: Some(number),
+            ..Default::default()
+        };
+        let pointers = BTreeMap::from([(
+            MOUSE,
+            PointerDeviceState {
+                horizontal: scroll_axis(2),
+                vertical: scroll_axis(3),
+            },
+        )]);
+        let motion = |event, deviceid, sourceid, axes| xinput::MotionEvent {
+            event,
+            deviceid,
+            sourceid,
+            valuator_mask: vec![axes, 0],
+            ..Default::default()
+        };
+        let mouse = |axes| motion(1, 2, MOUSE, axes);
+        let is_superseded = |motion, next| is_superseded(&motion, &next, &pointers);
+
+        assert!(is_superseded(mouse(0b11), mouse(0b11)));
+        // A mouse can report only the axis it moved along.
+        assert!(is_superseded(mouse(0b01), mouse(0b10)));
+        // The third axis of a pen is its pressure.
+        assert!(is_superseded(
+            motion(1, 2, PEN, 0b111),
+            motion(1, 2, PEN, 0b111)
+        ));
+        for scrolling in [0b0111, 0b1011, 0b1000] {
+            assert!(!is_superseded(mouse(scrolling), mouse(0b11)));
+        }
+        assert!(is_superseded(mouse(0b11), mouse(0b1011)));
+        assert!(!is_superseded(mouse(0b11), mouse(0b1000)));
+
+        let in_other_window = motion(3, 2, MOUSE, 0b11);
+        assert!(!is_superseded(mouse(0b11), in_other_window));
+        let of_other_pointer = motion(1, 4, MOUSE, 0b11);
+        assert!(!is_superseded(mouse(0b11), of_other_pointer));
     }
 
     #[test]

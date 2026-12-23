@@ -2415,11 +2415,18 @@ impl accesskit::DeactivationHandler for TrivialDeactivationHandler {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::linux::X11Connection;
     use gpui::{point, size};
+    use std::cell::Cell;
 
     fn x11_window() -> (Rc<dyn PlatformWindow>, X11WindowStatePtr) {
-        use crate::linux::{LinuxCommon, X11Connection};
-        use gpui::{Empty, GraphicalEnvironment, WindowHandle};
+        let (_event_loop, client) = x11_client();
+        open_x11_window(&client)
+    }
+
+    fn x11_client() -> (calloop::EventLoop<'static, ()>, X11Connection) {
+        use crate::linux::LinuxCommon;
+        use gpui::GraphicalEnvironment;
 
         let event_loop = calloop::EventLoop::try_new().unwrap();
         let (common, _main, _power) = LinuxCommon::new(event_loop.get_signal());
@@ -2429,6 +2436,12 @@ mod tests {
             &GraphicalEnvironment::detect(),
         )
         .unwrap();
+        (event_loop, client)
+    }
+
+    fn open_x11_window(client: &X11Connection) -> (Rc<dyn PlatformWindow>, X11WindowStatePtr) {
+        use gpui::{Empty, WindowHandle};
+
         let params = WindowParams {
             window_bounds: WindowBounds::Windowed(Bounds::new(
                 Point::default(),
@@ -2546,6 +2559,43 @@ mod tests {
             assert_eq!(window.is_hovered(), hovered);
         }
         assert_eq!(*notifications.borrow(), [true, false]);
+    }
+
+    #[test]
+    #[ignore = "requires an X11 display"]
+    fn events_read_by_a_handler_wake_the_loop() -> anyhow::Result<()> {
+        let (mut event_loop, client) = x11_client();
+        // A hidden window has no frame timer, which would look for events as well.
+        let (window, state) = open_x11_window(&client);
+        let atoms = state.state.borrow().atoms;
+        let id = state.x_window;
+        let data = [atoms.WM_DELETE_WINDOW, 0, 0, 0, 0];
+        let request = xproto::ClientMessageEvent::new(32, id, atoms.WM_PROTOCOLS, data);
+        let requests = Rc::new(Cell::new(0));
+        window.on_should_close(Box::new({
+            let (xcb, requests) = (state.xcb.clone(), requests.clone());
+            move || {
+                requests.set(requests.get() + 1);
+                if requests.get() == 1 {
+                    // Waiting for the result also reads the event from the socket.
+                    xcb.send_event(false, id, xproto::EventMask::NO_EVENT, request)
+                        .unwrap()
+                        .check()
+                        .unwrap();
+                }
+                false
+            }
+        }));
+
+        let xcb = &state.xcb;
+        xcb.send_event(false, id, xproto::EventMask::NO_EVENT, request)?;
+        xcb.flush()?;
+        while requests.get() == 0 {
+            event_loop.dispatch(None, &mut ())?;
+        }
+        event_loop.dispatch(std::time::Duration::ZERO, &mut ())?;
+        assert_eq!(requests.get(), 2);
+        Ok(())
     }
 
     #[test]

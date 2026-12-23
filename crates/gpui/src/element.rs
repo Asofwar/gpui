@@ -249,6 +249,14 @@ impl PathHash {
         Self(hasher.finish())
     }
 
+    /// The layout scope of a list row at this path. No element id hashes to the same value.
+    pub(crate) fn extend_with_row(self, index: usize) -> Self {
+        use std::hash::{Hash, Hasher};
+        let mut hasher = FxHasher::with_seed(self.0 as usize);
+        (usize::MAX, index).hash(&mut hasher);
+        Self(hasher.finish())
+    }
+
     /// Distinguishes layout scopes at different record nesting depths (e.g., a cached
     /// view's outer placeholder box in its parent vs. its inner root element).
     #[inline]

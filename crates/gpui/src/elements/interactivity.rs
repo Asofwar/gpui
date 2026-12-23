@@ -1792,7 +1792,7 @@ pub trait StatefulInteractiveElement: InteractiveElement {
     ) -> Self {
         self.interactivity()
             .a11y_action_listeners
-            .push((action, Box::new(listener)));
+            .push((action, Rc::new(RefCell::new(listener))));
         self
     }
 
@@ -2534,7 +2534,9 @@ impl Interactivity {
                             this.clamp_scroll_position(bounds, content_size, style, window);
                         let pushed_group =
                             if let (Some(group), Some(hitbox)) = (&this.group, &hitbox) {
-                                let position = window.mouse_position();
+                                // Not `mouse_position()`: a move of the window that changes this
+                                // also changes the hit test, or the group is covered.
+                                let position = window.mouse_position;
                                 let contains_mouse = hitbox.bounds.contains(&position)
                                     && window.content_clip().contains(position);
                                 this.prepaint_group_contains_mouse = contains_mouse;
@@ -2870,7 +2872,9 @@ impl Interactivity {
                                             for (action, listener) in
                                                 this.a11y_action_listeners.drain(..)
                                             {
-                                                window.on_a11y_action(node_id, action, listener);
+                                                window
+                                                    .a11y
+                                                    .add_action_listener(node_id, action, listener);
                                             }
                                         }
                                     }

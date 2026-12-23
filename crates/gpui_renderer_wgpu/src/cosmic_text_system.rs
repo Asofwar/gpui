@@ -38,7 +38,10 @@ use std::{
 };
 use swash::{
     scale::{Render, ScaleContext, Source, StrikeWith, outline::Outline},
-    zeno::{Format, Mask, Origin, Placement, Scratch, Style as ZenoStyle, Vector},
+    zeno::{
+        Bounds as ZenoBounds, Format, Mask, Origin, PathData, Placement, Point as ZenoPoint,
+        Scratch, Style as ZenoStyle, Vector, Verb,
+    },
 };
 use unicode_properties::{EmojiStatus, UnicodeEmoji as _};
 use unicode_script::{Script, UnicodeScript as _};
@@ -49,6 +52,9 @@ use crate::paint_graph;
 /// How much text is shaped before words unused since the last trim leave the shaped word cache.
 const SHAPED_TEXT_BEFORE_TRIM: usize = 32 * 1024;
 
+/// How many hinted outlines are kept. As many as a hash table with 1024 buckets holds.
+const MAX_CACHED_OUTLINES: usize = 896;
+
 pub struct CosmicTextSystem(RwLock<CosmicTextSystemState>, Mutex<Rasterizer>);
 
 struct RasterFont {
@@ -56,20 +62,60 @@ struct RasterFont {
     coords: Vec<swash::NormalizedCoord>,
 }
 
-enum PendingGlyph {
-    None,
-    /// `scratch_outline` holds the scaled, hinted outline for `params`.
-    Outline(RenderGlyphParams),
-    /// `scratch_image` holds the rendered bitmap or color image for `params`.
-    Image(RenderGlyphParams),
+/// What the hinted outline of a glyph depends on. Its subpixel variants and its grayscale and
+/// subpixel antialiased bitmaps are all drawn from the same outline.
+#[derive(PartialEq, Eq, Hash)]
+struct OutlineKey {
+    font_id: FontId,
+    glyph_id: GlyphId,
+    pixel_size_bits: u32,
+}
+
+impl OutlineKey {
+    /// `None` for emoji, which are drawn in color.
+    fn new(params: &RenderGlyphParams) -> Option<Self> {
+        (!params.is_emoji).then(|| Self {
+            font_id: params.font_id,
+            glyph_id: params.glyph_id,
+            pixel_size_bits: (f32::from(params.font_size) * params.scale_factor).to_bits(),
+        })
+    }
+}
+
+struct CachedOutline {
+    points: Box<[ZenoPoint]>,
+    verbs: Box<[Verb]>,
+    bounds: ZenoBounds,
+}
+
+impl CachedOutline {
+    fn new(outline: &Outline, scratch: &mut Scratch) -> Self {
+        Self {
+            points: outline.points().into(),
+            verbs: outline.verbs().into(),
+            bounds: scratch.bounds(outline.path(), ZenoStyle::default(), None),
+        }
+    }
+
+    fn path(&self) -> impl PathData + '_ {
+        (&self.points[..], &self.verbs[..])
+    }
+
+    fn raster_bounds(&self, subpixel_offset: Vector) -> Bounds<DevicePixels> {
+        placement_to_bounds(outline_placement(self.bounds, subpixel_offset))
+    }
 }
 
 struct Rasterizer {
     scale_context: ScaleContext,
     zeno_scratch: Scratch,
     scratch_outline: Outline,
+    /// The outlines of glyphs drawn lately. Hinting runs a program of the font for each glyph,
+    /// which takes longer than drawing the glyph.
+    outlines: FxHashMap<OutlineKey, CachedOutline>,
     scratch_image: swash::scale::image::Image,
-    pending_glyph: PendingGlyph,
+    /// The glyph whose bitmap or color image `scratch_image` holds.
+    pending_image: Option<RenderGlyphParams>,
     /// Append-only mirror of `CosmicTextSystemState::loaded_fonts`, synced lazily
     /// so warm glyph measurement and rasterization never contend with `layout_line`.
     fonts: Vec<RasterFont>,
@@ -81,8 +127,9 @@ impl Rasterizer {
             scale_context: ScaleContext::new(),
             zeno_scratch: Scratch::new(),
             scratch_outline: Outline::new(),
+            outlines: FxHashMap::default(),
             scratch_image: swash::scale::image::Image::new(),
-            pending_glyph: PendingGlyph::None,
+            pending_image: None,
             fonts: Vec::new(),
         }
     }
@@ -110,7 +157,11 @@ impl Rasterizer {
         let glyph_id: u16 = params.glyph_id.0.try_into()?;
         let subpixel_offset = subpixel_offset(params);
 
-        if !params.is_emoji {
+        if let Some(outline_key) = OutlineKey::new(params) {
+            if let Some(outline) = self.outlines.get(&outline_key) {
+                return Ok(outline.raster_bounds(subpixel_offset));
+            }
+
             let raster_font = &self.fonts[params.font_id.0];
             let pixel_size = f32::from(params.font_size) * params.scale_factor;
             let mut scaler = self
@@ -122,7 +173,7 @@ impl Rasterizer {
                 .build();
 
             if scaler.has_bitmaps() {
-                self.pending_glyph = PendingGlyph::None;
+                self.pending_image = None;
                 self.scratch_image.clear();
                 if scaler.scale_bitmap_into(
                     glyph_id,
@@ -131,38 +182,34 @@ impl Rasterizer {
                 ) {
                     let bounds = placement_to_bounds(self.scratch_image.placement);
                     if !bounds.is_zero() {
-                        self.pending_glyph = PendingGlyph::Image(params.clone());
+                        self.pending_image = Some(params.clone());
                     }
                     return Ok(bounds);
                 }
             }
 
-            if scaler.has_outlines() {
-                self.pending_glyph = PendingGlyph::None;
-                if scaler.scale_outline_into(glyph_id, &mut self.scratch_outline) {
-                    let placement = outline_placement(
-                        &self.scratch_outline,
-                        &mut self.zeno_scratch,
-                        subpixel_offset,
-                    );
-                    let bounds = placement_to_bounds(placement);
-                    if !bounds.is_zero() {
-                        self.pending_glyph = PendingGlyph::Outline(params.clone());
-                    }
-                    return Ok(bounds);
+            if scaler.has_outlines()
+                && scaler.scale_outline_into(glyph_id, &mut self.scratch_outline)
+            {
+                let outline = CachedOutline::new(&self.scratch_outline, &mut self.zeno_scratch);
+                let bounds = outline.raster_bounds(subpixel_offset);
+                if self.outlines.len() >= MAX_CACHED_OUTLINES {
+                    self.outlines = FxHashMap::default();
                 }
+                self.outlines.insert(outline_key, outline);
+                return Ok(bounds);
             }
             return Ok(Bounds::default());
         }
 
-        self.pending_glyph = PendingGlyph::None;
+        self.pending_image = None;
         self.scratch_image.clear();
-        if !self.render_glyph_image_into(params, glyph_id, subpixel_offset)? {
+        if !self.render_emoji_into_scratch(params, glyph_id, subpixel_offset) {
             return Ok(Bounds::default());
         }
         let bounds = placement_to_bounds(self.scratch_image.placement);
         if !bounds.is_zero() {
-            self.pending_glyph = PendingGlyph::Image(params.clone());
+            self.pending_image = Some(params.clone());
         }
         Ok(bounds)
     }
@@ -178,52 +225,46 @@ impl Rasterizer {
         }
 
         let subpixel_offset = subpixel_offset(params);
-        let (content, source, mut data) = match &self.pending_glyph {
-            PendingGlyph::Outline(key) if key == params => {
-                self.pending_glyph = PendingGlyph::None;
-                let format = if params.subpixel_rendering {
-                    Format::subpixel_bgra()
-                } else {
-                    Format::Alpha
-                };
-                let mut data = Vec::new();
-                Mask::with_scratch(self.scratch_outline.path(), &mut self.zeno_scratch)
-                    .format(format)
-                    .origin(Origin::BottomLeft)
-                    .offset(subpixel_offset)
-                    .render_offset(subpixel_offset)
-                    .inspect(|fmt, w, h| {
-                        data.resize(fmt.buffer_size(w, h), 0);
-                    })
-                    .render_into(&mut data[..], None);
-                let content = if params.subpixel_rendering {
-                    swash::scale::image::Content::SubpixelMask
-                } else {
-                    swash::scale::image::Content::Mask
-                };
-                (content, Source::Outline, data)
-            }
-            PendingGlyph::Image(key) if key == params => {
-                self.pending_glyph = PendingGlyph::None;
-                (
-                    self.scratch_image.content,
-                    self.scratch_image.source,
-                    std::mem::take(&mut self.scratch_image.data),
-                )
-            }
-            _ => {
-                self.pending_glyph = PendingGlyph::None;
-                let glyph_id: u16 = params.glyph_id.0.try_into()?;
-                self.scratch_image.clear();
-                if !self.render_glyph_image_into(params, glyph_id, subpixel_offset)? {
-                    anyhow::bail!("no glyph image for nonempty raster bounds");
-                }
-                (
-                    self.scratch_image.content,
-                    self.scratch_image.source,
-                    std::mem::take(&mut self.scratch_image.data),
-                )
-            }
+        let outline_key = OutlineKey::new(params);
+        let is_prepared = self.pending_image.as_ref() == Some(params)
+            || outline_key
+                .as_ref()
+                .is_some_and(|key| self.outlines.contains_key(key));
+        if !is_prepared {
+            self.raster_bounds(params)?;
+        }
+
+        let outline = outline_key.and_then(|key| self.outlines.get(&key));
+        let (content, source, mut data) = if let Some(outline) = outline {
+            let format = if params.subpixel_rendering {
+                Format::subpixel_bgra()
+            } else {
+                Format::Alpha
+            };
+            let mut data = Vec::new();
+            Mask::with_scratch(outline.path(), &mut self.zeno_scratch)
+                .format(format)
+                .origin(Origin::BottomLeft)
+                .offset(subpixel_offset)
+                .render_offset(subpixel_offset)
+                .inspect(|fmt, w, h| {
+                    data.resize(fmt.buffer_size(w, h), 0);
+                })
+                .render_into(&mut data[..], None);
+            let content = if params.subpixel_rendering {
+                swash::scale::image::Content::SubpixelMask
+            } else {
+                swash::scale::image::Content::Mask
+            };
+            (content, Source::Outline, data)
+        } else if self.pending_image.take().as_ref() == Some(params) {
+            (
+                self.scratch_image.content,
+                self.scratch_image.source,
+                std::mem::take(&mut self.scratch_image.data),
+            )
+        } else {
+            anyhow::bail!("no glyph image for nonempty raster bounds");
         };
 
         let bitmap_size = glyph_bounds.size;
@@ -261,51 +302,43 @@ impl Rasterizer {
         }
     }
 
-    fn render_glyph_image_into(
+    fn render_emoji_into_scratch(
         &mut self,
         params: &RenderGlyphParams,
         glyph_id: u16,
         subpixel_offset: Vector,
-    ) -> Result<bool> {
+    ) -> bool {
         let raster_font = &self.fonts[params.font_id.0];
         let font_ref = raster_font.font.as_swash();
-        let pixel_size = f32::from(params.font_size);
+        let pixel_size = f32::from(params.font_size) * params.scale_factor;
 
-        if params.is_emoji {
-            // Emoji lie on whole pixels, so there is no subpixel offset.
-            let image = paint_graph::render(
-                raster_font.font.data(),
-                raster_font.font.as_peniko().index,
-                &raster_font.coords,
-                glyph_id,
-                pixel_size * params.scale_factor,
-            );
-            // A glyph that can't be drawn gets its plain outline below.
-            if let Some(Some(image)) = image.log_err() {
-                self.scratch_image = image;
-                return Ok(true);
-            }
+        // Emoji lie on whole pixels, so there is no subpixel offset.
+        let image = paint_graph::render(
+            raster_font.font.data(),
+            raster_font.font.as_peniko().index,
+            &raster_font.coords,
+            glyph_id,
+            pixel_size,
+        );
+        // A glyph that can't be drawn gets its plain outline below.
+        if let Some(Some(image)) = image.log_err() {
+            self.scratch_image = image;
+            return true;
         }
 
         let mut scaler = self
             .scale_context
             .builder(font_ref)
-            .size(pixel_size * params.scale_factor)
+            .size(pixel_size)
             .hint(true)
             .normalized_coords(&raster_font.coords)
             .build();
 
-        let sources: &[Source] = if params.is_emoji {
-            &[
-                Source::ColorOutline(0),
-                Source::ColorBitmap(StrikeWith::BestFit),
-                Source::Outline,
-            ]
-        } else {
-            &[Source::Bitmap(StrikeWith::ExactSize), Source::Outline]
-        };
-
-        let mut renderer = Render::new(sources);
+        let mut renderer = Render::new(&[
+            Source::ColorOutline(0),
+            Source::ColorBitmap(StrikeWith::BestFit),
+            Source::Outline,
+        ]);
         if params.subpixel_rendering {
             // There seems to be a bug in Swash where the B and R values are swapped.
             renderer
@@ -315,7 +348,7 @@ impl Rasterizer {
             renderer.format(Format::Alpha).offset(subpixel_offset);
         }
 
-        Ok(renderer.render_into(&mut scaler, glyph_id, &mut self.scratch_image))
+        renderer.render_into(&mut scaler, glyph_id, &mut self.scratch_image)
     }
 }
 
@@ -335,11 +368,10 @@ fn placement_to_bounds(placement: Placement) -> Bounds<DevicePixels> {
     }
 }
 
-/// Computes the exact `zeno::Mask` placement for `outline` with `Origin::BottomLeft`
+/// Computes the exact `zeno::Mask` placement for an outline with `bounds`, `Origin::BottomLeft`
 /// and `Fill::NonZero` without rasterizing pixels.
 #[inline]
-fn outline_placement(outline: &Outline, scratch: &mut Scratch, offset: Vector) -> Placement {
-    let mut bounds = scratch.bounds(outline.path(), ZenoStyle::default(), None);
+fn outline_placement(mut bounds: ZenoBounds, offset: Vector) -> Placement {
     bounds.min = (bounds.min + offset).floor();
     bounds.max = (bounds.max + offset).ceil();
     let bounds_offset = Vector::new(-bounds.min.x, -bounds.min.y);
@@ -1825,6 +1857,28 @@ impl CosmicTextSystemState {
         layout.descent = layout.descent.max(segment.descent);
     }
 
+    /// The font that most of a line is in. Its attributes become the default ones of the line.
+    ///
+    /// cosmic-text adds every attribute that differs from the default to the key of a shaped word,
+    /// and looks up an empty word before a word that is not ASCII and starts with such attributes.
+    ///
+    /// Returns `None` if some of the text has no font. It keeps the attributes of [`Attrs::new`].
+    fn main_font(&self, text: &str, font_runs: &[FontRun]) -> Option<FontId> {
+        let mut lengths = SmallVec::<[(FontId, usize); 4]>::new();
+        for run in font_runs.iter().filter(|run| run.len > 0) {
+            match lengths
+                .iter_mut()
+                .find(|(font_id, _)| *font_id == run.font_id)
+            {
+                Some((_, len)) => *len += run.len,
+                None => lengths.push((run.font_id, run.len)),
+            }
+        }
+        let covered_len = lengths.iter().map(|(_, len)| len).sum::<usize>();
+        let (font_id, _) = lengths.into_iter().max_by_key(|(_, len)| *len)?;
+        (covered_len == text.len()).then_some(font_id)
+    }
+
     fn layout_line_no_separators(
         &mut self,
         text: &str,
@@ -1832,7 +1886,15 @@ impl CosmicTextSystemState {
         font_runs: &[FontRun],
         first_segment: bool,
     ) -> LineLayout {
-        let mut attrs_list = AttrsList::new(&Attrs::new());
+        let main_font = self
+            .main_font(text, font_runs)
+            .and_then(|font_id| Some((font_id, self.font_match_properties(font_id)?)));
+        let mut attrs_list = AttrsList::new(&match &main_font {
+            Some((font_id, properties)) => {
+                properties.attributes(*font_id, &properties.primary_family_name)
+            }
+            None => Attrs::new(),
+        });
         let mut offs = 0;
         let mut max_ascent = 0.0f32;
         let mut max_descent = 0.0f32;
@@ -1912,6 +1974,16 @@ impl CosmicTextSystemState {
             .is_some_and(|(range, _)| *range != (0..text.len()));
         let shared_words = mark_right_to_left_spans(text, offs, &mut attrs_list)
             .then(|| std::mem::take(&mut self.font_system.shape_run_cache));
+        // cosmic-text compares every span with every word, also when it repeats the default.
+        let is_default_only = attrs_list
+            .spans_iter()
+            .exactly_one()
+            .is_ok_and(|(range, attrs)| {
+                *range == (0..text.len()) && attrs.as_attrs() == attrs_list.defaults()
+            });
+        if is_default_only {
+            attrs_list.clear_spans();
+        }
 
         if offs < text.len() {
             self.ensure_default_system_font_promoted();
@@ -4816,21 +4888,72 @@ mod tests {
         Ok(())
     }
 
+    /// Whether a line that is mostly in the given font can reuse the shape of a word in that font.
+    fn is_word_cached(text_system: &CosmicTextSystem, font_id: FontId, word: &str) -> bool {
+        let mut state = text_system.0.write();
+        let properties = state.font_match_properties(font_id).unwrap();
+        let attrs = properties.attributes(font_id, &properties.primary_family_name);
+        let key = cosmic_text::ShapeRunKey {
+            text: word.to_string(),
+            default_attrs: cosmic_text::AttrsOwned::new(&attrs),
+            attrs_spans: Vec::new(),
+        };
+        state.font_system.shape_run_cache.get(&key).is_some()
+    }
+
+    #[test]
+    fn lines_with_another_font_share_the_words_of_their_main_font() -> Result<()> {
+        let text_system = text_system()?;
+        text_system.add_fonts(vec![Cow::Borrowed(LILEX)])?;
+        let main = text_system.font_id(&gpui::font("IBM Plex Sans"))?;
+        let other = text_system.font_id(&gpui::font("Lilex"))?;
+        let run = |len, font_id| FontRun { len, font_id };
+
+        // The main font has two shorter parts in the last line.
+        text_system.layout_line("Name: first", gpui::px(14.), &[run(5, other), run(6, main)]);
+        text_system.layout_line("second code", gpui::px(14.), &[run(7, main), run(4, other)]);
+        text_system.layout_line(
+            "some third text",
+            gpui::px(14.),
+            &[run(4, main), run(7, other), run(4, main)],
+        );
+        for word in ["first", "second", "some", "text"] {
+            assert!(is_word_cached(&text_system, main, word), "{word}");
+        }
+        for word in ["Name:", "code", "third"] {
+            assert!(!is_word_cached(&text_system, main, word), "{word}");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn a_word_in_two_fonts_keeps_both() -> Result<()> {
+        let text_system = text_system()?;
+        text_system.add_fonts(vec![Cow::Borrowed(LILEX)])?;
+        let first = text_system.font_id(&gpui::font("IBM Plex Sans"))?;
+        let second = text_system.font_id(&gpui::font("Lilex"))?;
+        for text in ["hello", "\u{43f}\u{440}\u{438}\u{432}\u{435}"] {
+            for split in 1..text.chars().count() {
+                let split = text.char_indices().nth(split).unwrap().0;
+                let runs = [(split, first), (text.len() - split, second)]
+                    .map(|(len, font_id)| FontRun { len, font_id });
+                let layout = text_system.layout_line(text, gpui::px(14.), &runs);
+                let fonts = layout
+                    .runs
+                    .iter()
+                    .map(|run| (run.font_id, run.glyphs[0].index))
+                    .collect::<Vec<_>>();
+                assert_eq!(fonts, [(first, 0), (second, split)], "{text:?} at {split}");
+            }
+        }
+        Ok(())
+    }
+
     #[test]
     fn shaped_words_are_trimmed_and_follow_font_changes() -> Result<()> {
         let text_system = text_system()?;
         let font_id = text_system.font_id(&gpui::font("IBM Plex Sans"))?;
-        let is_cached = |word: &str| {
-            let mut state = text_system.0.write();
-            let properties = state.font_match_properties(font_id).unwrap();
-            let attrs = properties.attributes(font_id, &properties.primary_family_name);
-            let key = cosmic_text::ShapeRunKey {
-                text: word.to_string(),
-                default_attrs: cosmic_text::AttrsOwned::new(&Attrs::new()),
-                attrs_spans: vec![(0..word.len(), cosmic_text::AttrsOwned::new(&attrs))],
-            };
-            state.font_system.shape_run_cache.get(&key).is_some()
-        };
+        let is_cached = |word: &str| is_word_cached(&text_system, font_id, word);
         layout_text(&text_system, "first")?;
         assert!(is_cached("first"));
         for line in 0..4_000 {
@@ -5927,6 +6050,103 @@ mod tests {
                         }
                     }
                 }
+            }
+        }
+        Ok(())
+    }
+
+    fn glyph_params(
+        font_id: FontId,
+        glyph_id: GlyphId,
+        font_size: f32,
+        subpixel_x: u8,
+    ) -> RenderGlyphParams {
+        RenderGlyphParams {
+            font_id,
+            glyph_id,
+            font_size: gpui::px(font_size),
+            subpixel_variant: point(subpixel_x, 0),
+            scale_factor: 1.0,
+            is_emoji: false,
+            subpixel_rendering: false,
+            dilation: 0,
+        }
+    }
+
+    fn draw_glyph(
+        system: &CosmicTextSystem,
+        params: &RenderGlyphParams,
+    ) -> Result<(Bounds<DevicePixels>, Vec<u8>)> {
+        let bounds = system.glyph_raster_bounds(params)?;
+        if bounds.is_zero() {
+            return Ok((bounds, Vec::new()));
+        }
+        Ok((bounds, system.rasterize_glyph(params, bounds)?.1))
+    }
+
+    #[test]
+    fn subpixel_variants_of_a_glyph_are_drawn_from_one_outline() -> Result<()> {
+        let system = text_system()?;
+        system.add_fonts(vec![Cow::Borrowed(LILEX)])?;
+        let font_id = system.font_id(&gpui::font("IBM Plex Sans"))?;
+        let other_id = system.font_id(&gpui::font("Lilex"))?;
+        let glyph_id = system.glyph_for_char(font_id, 'g').context("missing g")?;
+        let variants = (0..SUBPIXEL_VARIANTS_X)
+            .map(|subpixel_x| glyph_params(font_id, glyph_id, 15.0, subpixel_x))
+            .collect_vec();
+        let larger = glyph_params(font_id, glyph_id, 16.0, 0);
+
+        let mut expected = Vec::new();
+        for params in &variants {
+            system.1.lock().outlines.clear();
+            expected.push(draw_glyph(&system, params)?);
+        }
+        assert!(expected.iter().all_unique());
+        let expected_larger = draw_glyph(&system, &larger)?;
+
+        system.1.lock().outlines.clear();
+        assert_eq!(draw_glyph(&system, &variants[0])?, expected[0]);
+        // An outline that is scaled from here on comes from the wrong font.
+        system.1.lock().fonts.swap(font_id.0, other_id.0);
+        for (params, expected) in variants.iter().zip(&expected) {
+            assert_eq!(&draw_glyph(&system, params)?, expected, "{params:?}");
+        }
+        assert_ne!(draw_glyph(&system, &larger)?, expected_larger);
+        Ok(())
+    }
+
+    #[test]
+    fn glyphs_are_drawn_correctly_after_their_outlines_were_dropped() -> Result<()> {
+        let system = text_system()?;
+        system.add_fonts(vec![Cow::Borrowed(LILEX)])?;
+        let fonts = [
+            system.font_id(&gpui::font("IBM Plex Sans"))?,
+            system.font_id(&gpui::font("Lilex"))?,
+        ];
+        let glyphs = fonts
+            .into_iter()
+            .cartesian_product([12.0, 13.0, 14.0, 15.5, 16.0, 18.0])
+            .cartesian_product(' '..='~')
+            .filter_map(|((font_id, font_size), character)| {
+                let glyph_id = system.glyph_for_char(font_id, character)?;
+                Some(glyph_params(font_id, glyph_id, font_size, 1))
+            })
+            .collect_vec();
+        assert!(glyphs.len() > MAX_CACHED_OUTLINES);
+
+        let mut expected = Vec::new();
+        for params in &glyphs {
+            system.1.lock().outlines.clear();
+            expected.push(draw_glyph(&system, params)?);
+        }
+        for (params, (bounds, _)) in glyphs.iter().zip(&expected) {
+            assert_eq!(system.glyph_raster_bounds(params)?, *bounds, "{params:?}");
+            assert!(system.1.lock().outlines.len() <= MAX_CACHED_OUTLINES);
+        }
+        for (params, (bounds, bytes)) in glyphs.iter().zip(expected) {
+            if !bounds.is_zero() {
+                let drawn = system.rasterize_glyph(params, bounds)?;
+                assert_eq!(drawn, (bounds.size, bytes), "{params:?}");
             }
         }
         Ok(())

@@ -12,6 +12,8 @@ use std::{
     time::Duration,
 };
 
+#[cfg(feature = "image")]
+mod compact_frames;
 mod image;
 #[cfg(feature = "image")]
 mod image_adapter;
@@ -267,6 +269,9 @@ pub struct RenderImage {
 
 enum ImageData {
     Frames(SmallVec<[ImageFrame; 1]>),
+    /// Decoded frames that are expanded when they are read.
+    #[cfg(feature = "image")]
+    Animation(Box<compact_frames::CompactFrames>),
     /// The bitmap of a vector image. Painting rasterizes the document at the painted
     /// size instead, so most images never need this one.
     Svg {
@@ -308,16 +313,16 @@ impl RenderImage {
 
     /// Create a still image or animation in playback order.
     pub fn from_frames(data: impl IntoIterator<Item = ImageFrame>) -> Self {
-        Self::from_frame_data(data.into_iter().collect(), None)
+        Self::from_data(ImageData::Frames(data.into_iter().collect()), None)
     }
 
-    fn from_frame_data(data: SmallVec<[ImageFrame; 1]>, repeat_count: Option<u32>) -> Self {
+    fn from_data(data: ImageData, repeat_count: Option<u32>) -> Self {
         Self {
             id: ImageId::next(),
             layout_size: ImageLayoutSize::RasterScale(1.0),
             svg: None,
             repeat_count,
-            data: ImageData::Frames(data),
+            data,
         }
     }
 
@@ -351,10 +356,13 @@ impl RenderImage {
 
     /// Convert this image into a byte slice.
     ///
-    /// The bitmap of a vector SVG is rasterized by the first call.
+    /// The bitmap of a vector SVG is rasterized by the first call. A frame of a decoded
+    /// animation is expanded by its first call and then stays in memory with the image.
     pub fn as_bytes(&self, frame_index: usize) -> Option<&[u8]> {
         match &self.data {
             ImageData::Frames(frames) => frames.get(frame_index).map(ImageFrame::as_bytes),
+            #[cfg(feature = "image")]
+            ImageData::Animation(frames) => frames.as_bytes(frame_index),
             ImageData::Svg {
                 document,
                 raster_scale,
@@ -374,13 +382,30 @@ impl RenderImage {
             ImageData::Frames(frames) => frames
                 .get(frame_index)
                 .is_some_and(|frame| frame.image.premultiplied),
+            // The built-in decoder makes frames with straight alpha.
+            #[cfg(feature = "image")]
+            ImageData::Animation(_) => false,
             ImageData::Svg { .. } => false,
+        }
+    }
+
+    /// The pixels of a frame for a single use, such as an atlas upload. Unlike
+    /// [`Self::as_bytes`], this doesn't keep the expanded frame of an animation.
+    pub(crate) fn pixels(&self, frame_index: usize) -> Option<Cow<'_, [u8]>> {
+        match &self.data {
+            #[cfg(feature = "image")]
+            ImageData::Animation(frames) => frames.pixels(frame_index),
+            ImageData::Frames(_) | ImageData::Svg { .. } => {
+                self.as_bytes(frame_index).map(Cow::Borrowed)
+            }
         }
     }
 
     fn frame_size(&self, frame_index: usize) -> Option<Size<DevicePixels>> {
         match &self.data {
             ImageData::Frames(frames) => frames.get(frame_index).map(ImageFrame::size),
+            #[cfg(feature = "image")]
+            ImageData::Animation(frames) => (frame_index < frames.len()).then(|| frames.size()),
             ImageData::Svg { size, .. } => (frame_index == 0).then_some(*size),
         }
     }
@@ -407,6 +432,8 @@ impl RenderImage {
     pub fn frame_duration(&self, frame_index: usize) -> Duration {
         let delay = match &self.data {
             ImageData::Frames(frames) => frames.get(frame_index).map(|frame| frame.delay),
+            #[cfg(feature = "image")]
+            ImageData::Animation(frames) => frames.delay(frame_index),
             ImageData::Svg { .. } => (frame_index == 0).then_some(Duration::ZERO),
         };
         delay.unwrap_or(Duration::from_millis(100))
@@ -416,6 +443,8 @@ impl RenderImage {
     pub fn frame_count(&self) -> usize {
         match &self.data {
             ImageData::Frames(frames) => frames.len(),
+            #[cfg(feature = "image")]
+            ImageData::Animation(frames) => frames.len(),
             ImageData::Svg { .. } => 1,
         }
     }
