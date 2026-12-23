@@ -208,6 +208,11 @@ fn set_ime_cursor_rectangle_after_done(
 /// failed-present frames, so matching the output's actual refresh rate wouldn't be observable.
 const FRAME_RETRY_INTERVAL: Duration = Duration::from_micros(16_667);
 
+/// How long a turn of the event loop hands every pointer move and scroll to the app. After that
+/// it only keeps up with the newest ones. Frame callbacks come through the same queue, and the
+/// compositor disconnects a client that doesn't empty it.
+const MAX_POINTER_TIME: Duration = Duration::from_millis(2);
+
 pub(crate) fn take_startup_activation_token_from_environment() -> Option<String> {
     let token = std::env::var(XDG_ACTIVATION_TOKEN_ENV_VAR)
         .ok()
@@ -516,6 +521,11 @@ pub(crate) struct WaylandClientState {
     /// What is scrolling in the current pointer frame, when the compositor says so.
     axis_source: Option<AxisSource>,
     mouse_location: Option<Point<Pixels>>,
+    /// How long the app has handled pointer moves and scrolling in this turn of the event loop.
+    pointer_time: Duration,
+    /// The pointer moves or the scrolling that this turn had no time for, as one event for the
+    /// window under the pointer. Whatever has to come after it handles it first.
+    waiting_input: Option<PlatformInput>,
     continuous_scroll_delta: Option<Point<Pixels>>,
     discrete_scroll_delta: Option<Point<f32>>,
     vertical_modifier: f32,
@@ -614,6 +624,44 @@ fn portal_parent<W>(
     is_toplevel: impl Fn(&W) -> bool,
 ) -> Option<W> {
     Some(outside_popups(focused, popup_parent)).filter(is_toplevel)
+}
+
+/// Adds `next` to `waiting` if one event can stand for both.
+fn merge_pointer_input(waiting: &mut PlatformInput, next: &PlatformInput) -> bool {
+    // Scrolling back can start at the end of the content, so it stays an event of its own.
+    fn same_direction(waiting: Point<f32>, next: Point<f32>) -> bool {
+        waiting.x * next.x >= 0.0 && waiting.y * next.y >= 0.0
+    }
+
+    match (waiting, next) {
+        (PlatformInput::MouseMove(waiting), PlatformInput::MouseMove(next)) => {
+            *waiting = next.clone();
+            true
+        }
+        (PlatformInput::Scroll(waiting), PlatformInput::Scroll(next))
+            if waiting.touch_phase == next.touch_phase =>
+        {
+            let delta = match (waiting.delta, next.delta) {
+                (ScrollDelta::Pixels(waiting), ScrollDelta::Pixels(next))
+                    if same_direction(waiting.map(f32::from), next.map(f32::from)) =>
+                {
+                    ScrollDelta::Pixels(waiting + next)
+                }
+                (ScrollDelta::Lines(waiting), ScrollDelta::Lines(next))
+                    if same_direction(waiting, next) =>
+                {
+                    ScrollDelta::Lines(waiting + next)
+                }
+                _ => return false,
+            };
+            *waiting = ScrollEvent {
+                delta,
+                ..next.clone()
+            };
+            true
+        }
+        _ => false,
+    }
 }
 
 /// Double-buffered text-input state, applied by the next `done`.
@@ -945,6 +993,54 @@ impl WaylandClientStatePtr {
             return None;
         }
         Some((id.clone(), output.clone()))
+    }
+
+    /// Hands a pointer move or scroll to `window`, the one under the pointer. Once the app has
+    /// spent `MAX_POINTER_TIME` on them in this turn of the event loop, `input` waits for the next
+    /// ones to be merged with it.
+    fn handle_pointer_input(&self, window: WaylandWindowStatePtr, input: PlatformInput) {
+        let client = self.get_client();
+        let mut state = client.borrow_mut();
+        if state.pointer_time < MAX_POINTER_TIME {
+            drop(state);
+            let started_at = Instant::now();
+            window.handle_input(input);
+            client.borrow_mut().pointer_time += started_at.elapsed();
+            return;
+        }
+        if let Some(waiting) = &mut state.waiting_input
+            && merge_pointer_input(waiting, &input)
+        {
+            return;
+        }
+        drop(state);
+        self.handle_waiting_input();
+        client.borrow_mut().waiting_input = Some(input);
+    }
+
+    /// Handles the pointer moves or the scrolling that wait, before an event that came after them.
+    fn handle_waiting_input(&self) {
+        let Some(client) = self.try_get_client() else {
+            return;
+        };
+        let mut state = client.borrow_mut();
+        let Some(input) = state.waiting_input.take() else {
+            return;
+        };
+        // The window is gone if a handler closed it.
+        let window = state.mouse_focused_window.clone();
+        drop(state);
+        if let Some(window) = window {
+            window.handle_input(input);
+        }
+    }
+
+    /// Ends a turn of the event loop, in which all events that were read have been dispatched.
+    fn finish_pointer_input(&self) {
+        self.handle_waiting_input();
+        if let Some(client) = self.try_get_client() {
+            client.borrow_mut().pointer_time = Duration::ZERO;
+        }
     }
 
     fn dispatch_scheduled_frames(&self) {
@@ -1515,6 +1611,8 @@ impl WaylandConnection {
             axis_stopped: false,
             axis_source: None,
             mouse_location: None,
+            pointer_time: Duration::ZERO,
+            waiting_input: None,
             continuous_scroll_delta: None,
             discrete_scroll_delta: None,
             vertical_modifier: -1.0,
@@ -1638,7 +1736,11 @@ impl WaylandConnection {
         client.register_source(
             handle.insert_source(WaylandSource::new(conn, event_queue), {
                 let mut client = pointer;
-                move |_, queue, _| queue.dispatch_pending(&mut client)
+                move |_, queue, _| {
+                    let dispatched = queue.dispatch_pending(&mut client);
+                    client.finish_pointer_input();
+                    dispatched
+                }
             }),
             "failed to register Wayland connection source",
         )?;
@@ -2155,6 +2257,7 @@ impl Dispatch<WlCallback, ObjectId> for WaylandClientStatePtr {
         _: &Connection,
         _: &QueueHandle<Self>,
     ) {
+        state.handle_waiting_input();
         let client = state.get_client();
         let mut state = client.borrow_mut();
         let Some(window) = get_window(&mut state, surface_id) else {
@@ -2516,6 +2619,7 @@ impl Dispatch<wl_keyboard::WlKeyboard, ()> for WaylandClientStatePtr {
         _: &Connection,
         _: &QueueHandle<Self>,
     ) {
+        this.handle_waiting_input();
         let client = this.get_client();
         let mut state = client.borrow_mut();
         // События освобождённой клавиатуры могли остаться в очереди.
@@ -2851,6 +2955,7 @@ impl Dispatch<zwp_text_input_v3::ZwpTextInputV3, ()> for WaylandClientStatePtr {
         _: &Connection,
         _: &QueueHandle<Self>,
     ) {
+        this.handle_waiting_input();
         let client = this.get_client();
         let mut state = client.borrow_mut();
         match event {
@@ -3012,6 +3117,14 @@ impl Dispatch<wl_pointer::WlPointer, ()> for WaylandClientStatePtr {
         _: &Connection,
         _: &QueueHandle<Self>,
     ) {
+        if matches!(
+            event,
+            wl_pointer::Event::Enter { .. }
+                | wl_pointer::Event::Leave { .. }
+                | wl_pointer::Event::Button { .. }
+        ) {
+            this.handle_waiting_input();
+        }
         let client = this.get_client();
         let mut state = client.borrow_mut();
 
@@ -3129,7 +3242,7 @@ impl Dispatch<wl_pointer::WlPointer, ()> for WaylandClientStatePtr {
                         modifiers: state.modifiers,
                     });
                     drop(state);
-                    window.handle_input(input);
+                    this.handle_pointer_input(window, input);
                 }
             }
             wl_pointer::Event::Button {
@@ -3327,7 +3440,7 @@ impl Dispatch<wl_pointer::WlPointer, ()> for WaylandClientStatePtr {
                         source: ScrollSource::Pointer,
                     });
                     drop(state);
-                    window.handle_input(input);
+                    this.handle_pointer_input(window, input);
                 }
             }
             _ => {}
@@ -3361,6 +3474,7 @@ impl Dispatch<zwp_pointer_gesture_pinch_v1::ZwpPointerGesturePinchV1, ()>
     ) {
         use gpui::PinchEvent;
 
+        this.handle_waiting_input();
         let client = this.get_client();
         let mut state = client.borrow_mut();
 
@@ -5985,6 +6099,196 @@ mod tests {
         );
         assert!(frame(vec![source(AxisSource::Wheel), stop(y)]).is_empty());
         assert!(frame(vec![stop(y)]).is_empty());
+    }
+
+    #[test]
+    fn a_busy_app_only_gets_the_newest_moves_and_scrolling() {
+        use wl_pointer::{Axis, ButtonState};
+
+        const BTN_LEFT: u32 = 0x110;
+        const EVENTS: u32 = 30;
+        const LAST: f32 = EVENTS as f32;
+
+        let mut client = TestClient::connect_with(
+            &[RegistryEvent::Global(100, "zwp_pointer_gestures_v1", 1)],
+            &[],
+        );
+        let window = client.open_window();
+        let work = Rc::new(Cell::new(Duration::from_millis(1)));
+        let log = Rc::new(RefCell::new(Vec::new()));
+        window.on_input(Box::new({
+            let work = work.clone();
+            let log = log.clone();
+            move |input| {
+                log.borrow_mut().push(match input {
+                    PlatformInput::MouseMove(event) => {
+                        std::thread::sleep(work.get());
+                        ("move", event.position.x.into())
+                    }
+                    PlatformInput::Scroll(event) => {
+                        std::thread::sleep(work.get());
+                        ("scroll", event.delta.pixel_delta(px(1.)).y.into())
+                    }
+                    PlatformInput::MouseDown(event) => ("press", event.position.x.into()),
+                    PlatformInput::MouseExited(event) => ("leave", event.position.x.into()),
+                    PlatformInput::ModifiersChanged(_) => ("modifiers", 0.),
+                    PlatformInput::Pinch(_) => ("pinch", 0.),
+                    input => panic!("{input:?}"),
+                });
+                gpui::DispatchEventResult::default()
+            }
+        }));
+        window.on_request_frame(Box::new({
+            let log = log.clone();
+            move |_| log.borrow_mut().push(("frame", 0.))
+        }));
+
+        let keyboard = client.enable_keyboard().id().protocol_id();
+        let seat = client.state().wl_seat.clone();
+        client.send(
+            &seat,
+            wl_seat::Event::Capabilities {
+                capabilities: WEnum::Value(
+                    wl_seat::Capability::Pointer | wl_seat::Capability::Keyboard,
+                ),
+            },
+        );
+        let pointer = client.state().wl_pointer.clone().expect("a pointer");
+        let pointer = pointer.id().protocol_id();
+        let pinch = client.state().pinch_gesture.clone().expect("a gesture");
+        let pinch = pinch.id().protocol_id();
+        let surface = window.0.surface().id().protocol_id();
+        client.emit(keyboard, wl_keyboard::EVT_ENTER_OPCODE, &[1, surface, 0]);
+
+        let enter = (
+            pointer,
+            wl_pointer::EVT_ENTER_OPCODE,
+            vec![1, surface, 0, 0],
+        );
+        let frame = (pointer, wl_pointer::EVT_FRAME_OPCODE, vec![]);
+        let moves = |count: u32| {
+            let frame = frame.clone();
+            (1..=count).flat_map(move |x| {
+                let motion = (pointer, wl_pointer::EVT_MOTION_OPCODE, vec![0, x * 256, 0]);
+                [motion, frame.clone()]
+            })
+        };
+        let scrolls = |count: u32| {
+            let frame = frame.clone();
+            let vertical = Axis::VerticalScroll.into();
+            (0..count).flat_map(move |_| {
+                let axis = (pointer, wl_pointer::EVT_AXIS_OPCODE, vec![0, vertical, 256]);
+                [axis, frame.clone()]
+            })
+        };
+
+        client.emit_together(&[enter.clone(), frame.clone()]);
+        assert_eq!(log.take(), [("move", 0.)]);
+
+        // What comes after the moves finds the pointer where they left it.
+        let next_frame = window.request_frame().id().protocol_id();
+        let pressed = ButtonState::Pressed.into();
+        for (name, event) in [
+            (
+                "press",
+                (
+                    pointer,
+                    wl_pointer::EVT_BUTTON_OPCODE,
+                    vec![2, 0, BTN_LEFT, pressed],
+                ),
+            ),
+            (
+                "modifiers",
+                (
+                    keyboard,
+                    wl_keyboard::EVT_MODIFIERS_OPCODE,
+                    vec![3, 0, 0, 0, 0],
+                ),
+            ),
+            (
+                "pinch",
+                (
+                    pinch,
+                    zwp_pointer_gesture_pinch_v1::EVT_BEGIN_OPCODE,
+                    vec![4, 0, surface, 2],
+                ),
+            ),
+            ("frame", (next_frame, wl_callback::EVT_DONE_OPCODE, vec![0])),
+            (
+                "leave",
+                (pointer, wl_pointer::EVT_LEAVE_OPCODE, vec![5, surface]),
+            ),
+        ] {
+            let events = moves(EVENTS).chain([event]).collect::<Vec<_>>();
+            client.emit_together(&events);
+
+            let log = log.take();
+            let (after, moves) = log.split_last().expect("events");
+            assert_eq!(after.0, name);
+            assert_eq!(moves.last(), Some(&("move", LAST)), "{name}");
+            // Two that take 1 ms each use up the time, and the last one stands for the others.
+            assert!(moves.len() <= 3, "{name}: {moves:?}");
+        }
+
+        // The last ones don't need another event to be handled, and no distance gets lost.
+        client.emit_together(&[enter, frame.clone()]);
+        log.take();
+        client.emit_together(&scrolls(EVENTS).chain(moves(EVENTS)).collect::<Vec<_>>());
+        let log_of_both = log.take();
+        let (last, scrolled) = log_of_both.split_last().expect("events");
+        assert_eq!(*last, ("move", LAST));
+        assert!(scrolled.len() <= 3, "{scrolled:?}");
+        assert!(scrolled.iter().all(|(name, _)| *name == "scroll"));
+        let distance = scrolled.iter().map(|(_, distance)| distance).sum::<f32>();
+        assert_eq!(distance, -3. * LAST);
+
+        // An app that keeps up gets every move, in later turns too. A pause of the thread can use
+        // up the time, so this has more than one try.
+        work.set(Duration::ZERO);
+        assert!((0..10).any(|_| {
+            client.emit_together(&moves(3).collect::<Vec<_>>());
+            log.take() == [("move", 1.), ("move", 2.), ("move", 3.)]
+        }));
+    }
+
+    #[test]
+    fn scrolling_is_only_merged_in_the_same_direction_and_unit() {
+        let scroll = |delta, touch_phase| {
+            PlatformInput::Scroll(ScrollEvent {
+                delta,
+                touch_phase,
+                ..Default::default()
+            })
+        };
+        let pixels = |x, y| ScrollDelta::Pixels(point(px(x), px(y)));
+        let lines = |x, y| ScrollDelta::Lines(point(x, y));
+        let merge = |waiting, next| {
+            let mut waiting = scroll(waiting, TouchPhase::Moved);
+            merge_pointer_input(&mut waiting, &scroll(next, TouchPhase::Moved)).then(|| {
+                let PlatformInput::Scroll(event) = waiting else {
+                    panic!("expected scrolling")
+                };
+                (event.delta.precise(), event.delta.pixel_delta(px(1.)))
+            })
+        };
+
+        assert_eq!(
+            merge(pixels(0., -2.), pixels(1., -3.)),
+            Some((true, point(px(1.), px(-5.))))
+        );
+        assert_eq!(
+            merge(lines(3., 0.), lines(3., 0.)),
+            Some((false, point(px(6.), px(0.))))
+        );
+        assert_eq!(merge(pixels(0., -2.), pixels(0., 3.)), None);
+        assert_eq!(merge(lines(3., 1.), lines(-3., 1.)), None);
+        assert_eq!(merge(pixels(0., 1.), lines(0., 1.)), None);
+
+        let mut moved = scroll(pixels(0., 1.), TouchPhase::Moved);
+        let ended = scroll(pixels(0., 0.), TouchPhase::Ended);
+        assert!(!merge_pointer_input(&mut moved, &ended));
+        let pointer_move = PlatformInput::MouseMove(MouseMoveEvent::default());
+        assert!(!merge_pointer_input(&mut moved, &pointer_move));
     }
 
     #[test]
