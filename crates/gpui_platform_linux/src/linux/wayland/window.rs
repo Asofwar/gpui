@@ -1565,6 +1565,24 @@ impl WaylandWindowStatePtr {
         if self.is_blocked() {
             return;
         }
+        let client = self.state.borrow().client.clone();
+        client.dispatch_window_input(self, input);
+    }
+
+    pub(super) fn same_window(&self, other: &Self) -> bool {
+        Rc::ptr_eq(&self.state, &other.state)
+    }
+
+    pub(super) fn deliver_input(&self, input: PlatformInput) {
+        // Deferred movement can outlive a transition to a blocked window.
+        if self.is_blocked()
+            && matches!(
+                input,
+                PlatformInput::MouseMove(_) | PlatformInput::Scroll(_)
+            )
+        {
+            return;
+        }
         let callback = self.callbacks.borrow_mut().input.take();
         if let Some(mut fun) = callback {
             let result = fun(input.clone());

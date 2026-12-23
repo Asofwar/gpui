@@ -126,6 +126,7 @@ pub struct AppleTextSystem {
     state: RwLock<AppleTextSystemState>,
     // Cached glyph measurement and drawing need not wait for line layout.
     sized_fonts: SizedFonts,
+    international_runs: RwLock<InternationalRunCache>,
 }
 
 #[derive(Clone, PartialEq, Eq, Hash)]
@@ -189,7 +190,161 @@ impl AppleTextSystem {
                 missing_glyph_sink: None,
             }),
             sized_fonts: SizedFonts::default(),
+            international_runs: RwLock::new(InternationalRunCache::default()),
         }
+    }
+}
+
+/// Unlike the ASCII fast path, this cache only handles lines containing non-ASCII
+/// characters. Keep simple LTR runs separate from context-dependent scripts.
+#[derive(Default)]
+struct InternationalRunCache {
+    runs: FxHashMap<(FontId, u32, bool), FxHashMap<Box<str>, InternationalRun>>,
+    text_bytes: usize,
+    glyphs: usize,
+}
+
+struct InternationalRun {
+    layout: LineLayout,
+    ascent: Pixels,
+    descent: Pixels,
+}
+
+fn simple_international_char(ch: char) -> bool {
+    matches!(ch,
+        ' '..='~'
+        | '\u{a0}'..='\u{ac}' | '\u{ae}'..='\u{24f}'
+        | '\u{370}'..='\u{482}' | '\u{48a}'..='\u{52f}'
+        | '\u{2010}'..='\u{2027}' | '€' | '₽' | '№')
+}
+
+impl AppleTextSystem {
+    fn layout_international_runs(
+        &self,
+        state: &mut AppleTextSystemState,
+        text: &str,
+        font_size: Pixels,
+        font_runs: &[FontRun],
+    ) -> Option<LineLayout> {
+        let px_size = f32::from(font_size);
+        if text.is_ascii()
+            || text.len() > 4096
+            || font_runs.len() < 2
+            || !px_size.is_finite()
+            || px_size <= 0.
+            || !text.chars().all(simple_international_char)
+            || font_runs
+                .iter()
+                .try_fold(0usize, |n, run| n.checked_add(run.len))?
+                != text.len()
+        {
+            return None;
+        }
+
+        let mut cache = self.international_runs.write();
+        if cache.text_bytes >= 16 * 1024 || cache.glyphs >= 32 * 1024 {
+            *cache = InternationalRunCache::default();
+        }
+        let mut runs: Vec<ShapedRun> = Vec::new();
+        let mut start = 0;
+        let mut width = px(0.);
+        let mut ascent = px(0.);
+        let mut descent = px(0.);
+        for (ix, run) in font_runs.iter().enumerate() {
+            let end = start + run.len;
+            let run_text = text.get(start..end)?;
+            if run_text.is_empty() {
+                // Empty runs do not advance the alternating size in the whole-line shaper.
+                return None;
+            }
+            let nudged = ix % 2 == 1;
+            let key = (run.font_id, px_size.to_bits(), nudged);
+            if !cache
+                .runs
+                .get(&key)
+                .is_some_and(|runs| runs.contains_key(run_text))
+            {
+                // A substituted glyph depends on the entire line. Never reuse it and let
+                // the ordinary shaper handle the complete line instead.
+                if !run_text.chars().all(|ch| {
+                    state
+                        .glyph_for_char(run.font_id, ch)
+                        .is_some_and(|id| id.0 != 0)
+                }) {
+                    return None;
+                }
+                let font = &state.fonts[run.font_id.0].font;
+                let metrics = font.metrics();
+                if metrics.units_per_em == 0 {
+                    return None;
+                }
+                let scale = px_size / metrics.units_per_em as f32;
+                let ascent = px(metrics.ascent * scale);
+                let descent = px(-metrics.descent * scale);
+                let sized = if nudged {
+                    px(px_size.next_up())
+                } else {
+                    font_size
+                };
+                // Probing a run is not a complete text layout. Only the whole-line fallback
+                // should report missing glyphs. The caller holds the state write lock.
+                let sink = state.missing_glyph_sink.take();
+                let layout = state.layout_line(
+                    run_text,
+                    sized,
+                    std::slice::from_ref(run),
+                    &self.sized_fonts,
+                );
+                state.missing_glyph_sink = sink;
+                if layout.runs.len() != 1
+                    || layout.runs[0].font_id != run.font_id
+                    || layout.runs[0].glyphs.is_empty()
+                    || layout.runs[0].glyphs.len() > 4 * run_text.len()
+                    || layout.runs[0]
+                        .glyphs
+                        .iter()
+                        .any(|glyph| glyph.id.0 == 0 || glyph.index >= run_text.len())
+                {
+                    return None;
+                }
+                cache.text_bytes += run_text.len();
+                cache.glyphs += layout.runs[0].glyphs.len();
+                cache.runs.entry(key).or_default().insert(
+                    run_text.into(),
+                    InternationalRun {
+                        layout,
+                        ascent,
+                        descent,
+                    },
+                );
+            }
+            let shaped = cache.runs.get(&key)?.get(run_text)?;
+            if runs.last().is_none_or(|last| last.font_id != run.font_id) {
+                runs.push(ShapedRun {
+                    font_id: run.font_id,
+                    glyphs: ShapedGlyphs::default(),
+                });
+            }
+            let glyphs = &mut runs.last_mut()?.glyphs;
+            for glyph in shaped.layout.runs[0].glyphs.iter() {
+                let mut glyph = glyph.clone();
+                glyph.index += start;
+                glyph.position.x += width;
+                glyphs.push(glyph);
+            }
+            width += shaped.layout.width;
+            ascent = px(f32::from(ascent).max(f32::from(shaped.ascent)));
+            descent = px(f32::from(descent).max(f32::from(shaped.descent)));
+            start = end;
+        }
+        Some(LineLayout {
+            runs,
+            font_size,
+            width,
+            ascent,
+            descent,
+            len: text.len(),
+        })
     }
 }
 
@@ -201,7 +356,12 @@ impl Default for AppleTextSystem {
 
 impl PlatformTextSystem for AppleTextSystem {
     fn add_fonts(&self, fonts: Vec<Cow<'static, [u8]>>) -> Result<()> {
-        self.state.write().add_fonts(fonts)
+        let mut state = self.state.write();
+        let result = state.add_fonts(fonts);
+        if result.is_ok() {
+            *self.international_runs.write() = InternationalRunCache::default();
+        }
+        result
     }
 
     fn all_font_names(&self) -> Vec<String> {
@@ -370,9 +530,12 @@ impl PlatformTextSystem for AppleTextSystem {
     }
 
     fn layout_line(&self, text: &str, font_size: Pixels, font_runs: &[FontRun]) -> LineLayout {
-        self.state
-            .write()
-            .layout_line(text, font_size, font_runs, &self.sized_fonts)
+        let mut state = self.state.write();
+        if let Some(layout) = self.layout_international_runs(&mut state, text, font_size, font_runs)
+        {
+            return layout;
+        }
+        state.layout_line(text, font_size, font_runs, &self.sized_fonts)
     }
 
     fn recommended_rendering_mode(
@@ -1304,6 +1467,85 @@ mod tests {
             assert_eq!(
                 font.as_concrete_TypeRef(),
                 second[key].as_concrete_TypeRef()
+            );
+        }
+    }
+
+    #[test]
+    fn test_international_runs_match_whole_core_text_line() {
+        let fonts = AppleTextSystem::new();
+        let regular = fonts.font_id(&font("Helvetica")).unwrap();
+        let mut bold_font = font("Helvetica");
+        bold_font.weight = FontWeight::BOLD;
+        let bold = fonts.font_id(&bold_font).unwrap();
+        let size = px(15.);
+        for (a, b, c) in [
+            ("привет", " café", " Ωμέγα"),
+            ("привет", " naïve", " Ωμέγα"),
+            ("Ёй", " café", " — №"),
+        ] {
+            let text = format!("{a}{b}{c}");
+            let font_runs = [
+                FontRun {
+                    len: a.len(),
+                    font_id: regular,
+                },
+                FontRun {
+                    len: b.len(),
+                    font_id: bold,
+                },
+                FontRun {
+                    len: c.len(),
+                    font_id: regular,
+                },
+            ];
+            let expected =
+                fonts
+                    .state
+                    .write()
+                    .layout_line(&text, size, &font_runs, &fonts.sized_fonts);
+            for _ in 0..2 {
+                let actual = fonts
+                    .layout_international_runs(&mut fonts.state.write(), &text, size, &font_runs)
+                    .expect("simple covered text");
+                assert!((f32::from(actual.width - expected.width)).abs() < 0.01);
+                assert_eq!(actual.ascent, expected.ascent);
+                assert_eq!(actual.descent, expected.descent);
+                assert_eq!(actual.runs.len(), expected.runs.len());
+                for (left, right) in actual.runs.iter().zip(&expected.runs) {
+                    assert_eq!(left.font_id, right.font_id);
+                    assert_eq!(left.glyphs.len(), right.glyphs.len());
+                    for (left, right) in left.glyphs.iter().zip(right.glyphs.iter()) {
+                        assert_eq!(left.id, right.id);
+                        assert_eq!(left.index, right.index);
+                        assert_eq!(left.is_emoji, right.is_emoji);
+                        assert!((f32::from(left.position.x - right.position.x)).abs() < 0.01);
+                        assert_eq!(left.position.y, right.position.y);
+                    }
+                }
+            }
+        }
+        assert!(!fonts.international_runs.read().runs.is_empty());
+        for text in ["привет\u{301}", "مرحبا", "привет\t", "привет\u{200d}"]
+        {
+            assert!(
+                fonts
+                    .layout_international_runs(
+                        &mut fonts.state.write(),
+                        text,
+                        size,
+                        &[
+                            FontRun {
+                                len: text.chars().next().unwrap().len_utf8(),
+                                font_id: regular
+                            },
+                            FontRun {
+                                len: text.len() - text.chars().next().unwrap().len_utf8(),
+                                font_id: regular
+                            }
+                        ]
+                    )
+                    .is_none()
             );
         }
     }

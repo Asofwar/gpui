@@ -312,9 +312,9 @@ impl Window {
                     .sprite_atlas
                     .get_or_insert_with(params.into(), &mut || {
                         let bytes = image
-                            .as_bytes(frame_index)
+                            .pixels(frame_index)
                             .expect("It's the caller's job to pass a valid frame index");
-                        Ok(Some((image.size(frame_index), Cow::Borrowed(bytes))))
+                        Ok(Some((image.size(frame_index), bytes)))
                     })?;
                 let Some(tile) = tile else {
                     return Ok(None);
@@ -1018,12 +1018,54 @@ mod tests {
         });
     }
 
+    #[cfg(feature = "image")]
+    #[gpui::test]
+    fn painting_a_decoded_animation_doesnt_keep_its_expanded_frames(cx: &mut TestAppContext) {
+        use crate::ImageDecoder as _;
+
+        let mut gif = Vec::new();
+        let mut encoder = image::codecs::gif::GifEncoder::new(&mut gif);
+        for color in [[255, 0, 0, 255], [0, 255, 0, 255]] {
+            let frame = image::RgbaImage::from_pixel(20, 1, image::Rgba(color));
+            encoder.encode_frame(image::Frame::new(frame)).unwrap();
+        }
+        drop(encoder);
+        let image = crate::DefaultImageDecoder
+            .decode(&gif, None, crate::ImageDecodeLimits::default())
+            .unwrap()
+            .unwrap();
+        let image = Arc::new(image);
+        let atlas = Rc::new(ImageUploadAtlas::default());
+        let frame_index = Rc::new(Cell::new(0));
+        let mut window = cx.add_empty_window();
+        window.update(|window, cx| {
+            window.sprite_atlas = atlas.clone();
+            window.replace_root(cx, |_, _| AtlasTestView {
+                image: Some(image.clone()),
+                frame_index: frame_index.clone(),
+                cached_child: None,
+            });
+            for (index, color) in [[0, 0, 255, 255], [0, 255, 0, 255]].into_iter().enumerate() {
+                frame_index.set(index);
+                window.refresh();
+                window.draw(cx).clear(cx);
+                assert_eq!(
+                    atlas.uploads.borrow().last().unwrap().0,
+                    size(DevicePixels(20), DevicePixels(1))
+                );
+                assert_eq!(*atlas.last_pixels.borrow(), color.repeat(20));
+                assert!(matches!(image.pixels(index), Some(Cow::Owned(_))));
+            }
+        });
+    }
+
     #[derive(Default)]
     struct ImageUploadAtlas {
         atlas: crate::HeadlessAtlas,
         limit: Option<DevicePixels>,
         reject_next: Cell<bool>,
         uploads: RefCell<Vec<(crate::Size<DevicePixels>, bool)>>,
+        last_pixels: RefCell<Vec<u8>>,
     }
 
     impl crate::PlatformAtlas for ImageUploadAtlas {
@@ -1046,6 +1088,7 @@ mod tests {
                 };
                 let covered = bytes.chunks_exact(4).any(|pixel| pixel[3] > 0);
                 self.uploads.borrow_mut().push((size, covered));
+                self.last_pixels.borrow_mut().clone_from(&bytes.to_vec());
                 if size.width.max(size.height) > limit || self.reject_next.take() {
                     return Ok(None);
                 }

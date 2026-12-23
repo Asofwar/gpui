@@ -129,6 +129,9 @@ pub(crate) struct FrameRecord {
     pub(crate) paint_children: Vec<Child>,
     last_used_frame: u64,
     painted: bool,
+    /// Both phases were recorded with active accessibility and made no accessibility changes.
+    pub(crate) a11y_neutral: bool,
+    pub(crate) a11y_focus: Option<crate::FocusId>,
     /// True if this record or a descendant holds an [`OuterGroupBinding`].
     has_outer_groups: bool,
 }

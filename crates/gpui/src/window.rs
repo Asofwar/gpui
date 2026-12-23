@@ -798,6 +798,7 @@ pub(crate) struct TooltipRequest {
 pub(crate) struct ElementIdStack {
     ids: SmallVec<[ElementId; 32]>,
     hashes: SmallVec<[PathHash; 32]>,
+    row: Option<(usize, PathHash)>,
 }
 
 impl ElementIdStack {
@@ -819,6 +820,13 @@ impl ElementIdStack {
     /// The hash of the whole path on the stack.
     fn hash(&self) -> PathHash {
         self.hashes.last().copied().unwrap_or(PathHash::EMPTY)
+    }
+
+    fn layout_scope(&self) -> PathHash {
+        match self.row {
+            Some((depth, scope)) if depth == self.ids.len() => scope,
+            _ => self.hash(),
+        }
     }
 
     pub(crate) fn global_id(&self) -> GlobalElementId {
@@ -1318,6 +1326,11 @@ pub struct Window {
     modifiers: Modifiers,
     capslock: Capslock,
     scale_factor: f32,
+    /// The platform bounds when the last move or resize was reported.
+    platform_bounds: Bounds<Pixels>,
+    /// These dependencies survive cached frames and reset on a full redraw.
+    position_drawn: Cell<bool>,
+    pointer_drawn: Cell<bool>,
     pub(crate) bounds_observers: SingleSubscriberSet<AnyObserver>,
     appearance: WindowAppearance,
     pub(crate) appearance_observers: SingleSubscriberSet<AnyObserver>,
@@ -1781,6 +1794,7 @@ impl Window {
         let modifiers = platform_window.modifiers();
         let capslock = platform_window.capslock();
         let content_size = platform_window.content_size();
+        let platform_bounds = platform_window.bounds();
         let scale_factor = platform_window.scale_factor();
         let appearance = platform_window.appearance();
         let text_system = Rc::new(WindowTextSystem::new(cx.text_system().clone()));
@@ -2250,7 +2264,7 @@ impl Window {
             let mut cx = cx.to_async();
             move || {
                 handle
-                    .update(&mut cx, |_, window, cx| window.bounds_changed(cx))
+                    .update(&mut cx, |_, window, cx| window.moved(cx))
                     .with_context(|| format!("handling move for window {:?}", handle.window_id()))
                     .log_err();
             }
@@ -2489,6 +2503,9 @@ impl Window {
             modifiers,
             capslock,
             scale_factor,
+            platform_bounds,
+            position_drawn: Cell::new(false),
+            pointer_drawn: Cell::new(false),
             bounds_observers: SingleSubscriberSet::new(),
             appearance,
             appearance_observers: SingleSubscriberSet::new(),
@@ -2785,6 +2802,15 @@ impl Window {
         style
     }
 
+    /// Resolve the innermost alignment without composing unrelated text style properties.
+    pub(crate) fn text_align(&self) -> crate::TextAlign {
+        self.text_style_stack
+            .iter()
+            .rev()
+            .find_map(|refinement| refinement.text_align)
+            .unwrap_or_default()
+    }
+
     /// Check if the platform window is maximized.
     ///
     /// On some platforms (namely Windows) this is different than the bounds being the size of the display
@@ -2842,6 +2868,7 @@ impl Window {
     /// of the display they restore to. On macOS, a zoomed window reports its
     /// current frame as [`WindowBounds::Windowed`].
     pub fn window_bounds(&self) -> WindowBounds {
+        self.record_move_draw_dependency(&self.position_drawn);
         self.platform_window.window_bounds()
     }
 
@@ -2851,6 +2878,7 @@ impl Window {
 
     /// Returns the window bounds excluding client-side decoration insets.
     pub fn inner_window_bounds(&self) -> WindowBounds {
+        self.record_move_draw_dependency(&self.position_drawn);
         self.platform_window.inner_window_bounds()
     }
 
@@ -3082,6 +3110,33 @@ impl Window {
     /// the platform window, then notifies observers. Normally called automatically
     /// by the platform's resize callback, but exposed publicly for test infrastructure.
     pub fn bounds_changed(&mut self, cx: &mut App) {
+        self.sync_move_bounds(cx, true);
+    }
+
+    /// Moving the window usually leaves its content unchanged; keep its last frame if possible.
+    fn moved(&mut self, cx: &mut App) {
+        let previous = self.platform_bounds;
+        let bounds = self.platform_window.bounds();
+        let only_moved = bounds.origin != previous.origin
+            && bounds.size == previous.size
+            && self.viewport_size == self.platform_window.content_size()
+            && self.scale_factor == self.platform_window.scale_factor()
+            && self.display_id == self.platform_window.display().map(|display| display.id());
+        let pointer = self.platform_window.mouse_position();
+        let redraw = !only_moved
+            || self.position_drawn.get()
+            || (pointer != self.mouse_position && {
+                let hit = self.rendered_frame.hit_test(pointer);
+                self.pointer_drawn.get()
+                    || hit.ids != self.mouse_hit_test.ids
+                    || hit.hover_hitbox_count != self.mouse_hit_test.hover_hitbox_count
+            });
+        self.sync_move_bounds(cx, redraw);
+    }
+
+    /// Update cached platform values and notify observers, regardless of whether a move redraws.
+    fn sync_move_bounds(&mut self, cx: &mut App, redraw: bool) {
+        self.platform_bounds = self.platform_window.bounds();
         let scale_factor = self.platform_window.scale_factor();
         if self.scale_factor != scale_factor {
             self.scale_factor = scale_factor;
@@ -3093,7 +3148,9 @@ impl Window {
         cx.sync_window_update_display(self);
         self.mouse_position = self.platform_window.mouse_position();
 
-        self.refresh();
+        if redraw {
+            self.refresh();
+        }
 
         self.bounds_observers
             .clone()
@@ -3106,6 +3163,9 @@ impl Window {
                 let display_id = window.platform_window.display().map(|display| display.id());
                 let moved = display_id != window.display_id;
                 window.display_id = display_id;
+                if moved {
+                    window.refresh();
+                }
                 moved.then_some(display_id)
             })
             .with_context(|| {
@@ -3185,7 +3245,18 @@ impl Window {
     /// The size can exceed [`Self::viewport_size`] by the window's frame: a
     /// native titlebar on macOS and Windows, and the visible border on Windows.
     pub fn bounds(&self) -> Bounds<Pixels> {
+        self.record_move_draw_dependency(&self.position_drawn);
         self.platform_window.bounds()
+    }
+
+    /// Record dependencies only during layout and paint, not while input or observers run.
+    fn record_move_draw_dependency(&self, dependency: &Cell<bool>) {
+        if matches!(
+            self.invalidator.inner.borrow().draw_phase,
+            DrawPhase::Prepaint | DrawPhase::Paint
+        ) {
+            dependency.set(true);
+        }
     }
 
     /// Returns the regions of this window obscured by system UI and the keyboard.
@@ -3550,6 +3621,34 @@ impl Window {
         })
     }
 
+    /// Layout identity for an otherwise anonymous row; this does not create an ElementId.
+    pub(crate) fn with_layout_row<R>(&mut self, index: usize, f: impl FnOnce(&mut Self) -> R) -> R {
+        let ids = &mut self.element_id_stack;
+        let row = (ids.len(), ids.layout_scope().extend_with_row(index));
+        let previous = ids.row.replace(row);
+        let result = f(self);
+        self.element_id_stack.row = previous;
+        result
+    }
+
+    /// Preserve row scope across a stateless component ID which has already been pushed.
+    pub(crate) fn with_component_scope<R>(
+        &mut self,
+        name: &'static str,
+        f: impl FnOnce(&mut Self) -> R,
+    ) -> R {
+        let ids = &mut self.element_id_stack;
+        let previous = ids.row;
+        if let Some((depth, scope)) = previous
+            && depth + 1 == ids.len()
+        {
+            ids.row = Some((depth + 1, scope.extend(&ElementId::from(name))));
+        }
+        let result = f(self);
+        self.element_id_stack.row = previous;
+        result
+    }
+
     /// Calls the provided closure with the element ID pushed on the stack.
     #[inline]
     pub fn with_id<R>(
@@ -3842,6 +3941,7 @@ impl Window {
 
     /// The position of the mouse relative to the window.
     pub fn mouse_position(&self) -> Point<Pixels> {
+        self.record_move_draw_dependency(&self.pointer_drawn);
         self.mouse_position
     }
 
@@ -3922,6 +4022,10 @@ impl Window {
         self.invalidate_entities();
         cx.clear_accessed_entities();
         debug_assert!(self.rendered_entity_stack.is_empty());
+        if self.refreshing {
+            self.position_drawn.set(false);
+            self.pointer_drawn.set(false);
+        }
         self.invalidator.set_dirty(
             false,
             #[cfg(feature = "profiler")]
@@ -4578,7 +4682,15 @@ impl Window {
         f: impl FnOnce(&mut Self) -> R,
     ) -> (FrameRecordId, R) {
         let id = self.rendered_frame.records.begin_prepaint();
+        let a11y_start = self.a11y.mutation_sequence();
+        let deferred_start = self.rendered_frame.active_deferred_draws.len();
+        let focus_start = self.focus;
         let result = f(self);
+        self.rendered_frame.records.current().a11y_neutral = self.a11y.is_active()
+            && self.a11y.mutation_sequence() == a11y_start
+            && self.rendered_frame.active_deferred_draws.len() == deferred_start
+            && self.focus == focus_start;
+        self.rendered_frame.records.current().a11y_focus = focus_start;
         self.rendered_frame.records.end_record();
         (id, result)
     }
@@ -4590,7 +4702,14 @@ impl Window {
         f: impl FnOnce(&mut Self) -> R,
     ) -> R {
         self.rendered_frame.records.begin_paint(id);
+        let a11y_start = self.a11y.mutation_sequence();
+        let focus_start = self.focus;
         let result = f(self);
+        let record = self.rendered_frame.records.current();
+        record.a11y_neutral &= self.a11y.is_active()
+            && self.a11y.mutation_sequence() == a11y_start
+            && self.focus == focus_start
+            && record.a11y_focus == focus_start;
         self.rendered_frame.records.end_record();
         if self.rendered_frame.records.is_at_root() {
             self.rendered_frame
@@ -5923,7 +6042,7 @@ impl Window {
 
         let scope = self
             .element_id_stack
-            .hash()
+            .layout_scope()
             .mix_depth(self.rendered_frame.records.depth());
         let layout_engine = self.layout_engine.as_mut().unwrap();
         let scopes_before = layout_engine.requested_scope_count();
@@ -6025,7 +6144,7 @@ impl Window {
         let scale_factor = self.scale_factor();
         let scope = self
             .element_id_stack
-            .hash()
+            .layout_scope()
             .mix_depth(self.rendered_frame.records.depth());
         let layout_engine = self.layout_engine.as_mut().unwrap();
         let scopes_before = layout_engine.requested_scope_count();
@@ -9673,6 +9792,223 @@ mod tests {
         assert_eq!(opened_display, Some(second_id));
     }
 
+    /// Moves the window by 10 pixels each time, with the pointer at the given place in it.
+    fn move_window(window: AnyWindowHandle, pointer: Point<Pixels>, cx: &mut TestAppContext) {
+        let test_window = cx.platform().expect_window(window);
+        let mut bounds = window
+            .update(cx, |_, window, _| window.bounds())
+            .expect("open window");
+        bounds.origin.x += px(10.);
+        test_window.simulate_move(bounds, pointer);
+        cx.run_until_parked();
+    }
+
+    #[gpui::test]
+    fn moving_a_window_keeps_its_last_frame(cx: &mut TestAppContext) {
+        struct Counter(Rc<Cell<usize>>);
+
+        impl Render for Counter {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                self.0.set(self.0.get() + 1);
+                div().size_full().id("content").hover(|style| style.p_1())
+            }
+        }
+
+        let renders = Rc::new(Cell::new(0));
+        let observed = Rc::new(RefCell::new(Vec::new()));
+        let window = cx.add_window({
+            let (renders, observed) = (renders.clone(), observed.clone());
+            move |window, cx| {
+                cx.observe_window_bounds(window, move |_, window, _| {
+                    observed
+                        .borrow_mut()
+                        .push((window.bounds().origin.x, window.mouse_position()));
+                })
+                .detach();
+                Counter(renders)
+            }
+        });
+        cx.run_until_parked();
+        let drawn = renders.get();
+        let left = window
+            .update(cx, |_, window, _| window.bounds().origin.x)
+            .unwrap();
+
+        // While a window is dragged, the pointer can be a little ahead of it.
+        for step in 1..=3 {
+            let pointer = point(px(20. + step as f32), px(20.));
+            move_window(window.into(), pointer, cx);
+            assert_eq!(
+                observed.take(),
+                [(left + px(10. * step as f32), pointer)],
+                "observers run and see the new position"
+            );
+            assert_eq!(renders.get(), drawn, "step {step}");
+        }
+
+        window
+            .update(cx, |_, window, _| window.resize(size(px(300.), px(200.))))
+            .unwrap();
+        cx.run_until_parked();
+        assert_eq!(renders.get(), drawn + 1, "a resize still redraws");
+    }
+
+    #[gpui::test]
+    fn moving_a_window_redraws_content_that_shows_its_position(cx: &mut TestAppContext) {
+        struct Position {
+            read: fn(&Window) -> Point<Pixels>,
+            shown: Rc<Cell<Point<Pixels>>>,
+        }
+
+        impl Render for Position {
+            fn render(&mut self, window: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                self.shown.set((self.read)(window));
+                Empty
+            }
+        }
+
+        struct Root(Entity<Position>);
+
+        impl Render for Root {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                self.0
+                    .clone()
+                    .cached(crate::StyleRefinement::default().size_full())
+            }
+        }
+
+        let reads: [fn(&Window) -> Point<Pixels>; 4] = [
+            |window| window.bounds().origin,
+            |window| window.window_bounds().get_bounds().origin,
+            |window| window.inner_window_bounds().get_bounds().origin,
+            |window| window.mouse_position(),
+        ];
+        for (ix, read) in reads.into_iter().enumerate() {
+            let shown = Rc::new(Cell::new(Point::default()));
+            let window = cx.add_window({
+                let shown = shown.clone();
+                move |_, cx| Root(cx.new(|_| Position { read, shown }))
+            });
+            cx.run_until_parked();
+
+            for step in 1..=3 {
+                move_window(window.into(), point(px(step as f32), px(1.)), cx);
+                let position = window.update(cx, |_, window, _| read(window)).unwrap();
+                assert_eq!(shown.get(), position, "read {ix}, step {step}");
+
+                // This frame reuses the view that shows the position.
+                window.update(cx, |_, _, cx| cx.notify()).unwrap();
+                cx.run_until_parked();
+            }
+
+            // A view that no longer shows the position is redrawn for one more move.
+            window
+                .update(cx, |root, _, cx| {
+                    root.0.update(cx, |position, cx| {
+                        position.read = |_| Point::default();
+                        cx.notify();
+                    });
+                })
+                .unwrap();
+            move_window(window.into(), point(px(4.), px(1.)), cx);
+            let not_drawn = point(px(-1.), px(-1.));
+            shown.set(not_drawn);
+            move_window(window.into(), point(px(5.), px(1.)), cx);
+            assert_eq!(shown.get(), not_drawn, "read {ix}");
+        }
+    }
+
+    #[gpui::test]
+    fn moving_a_window_updates_hover_under_a_still_pointer(cx: &mut TestAppContext) {
+        struct Hoverable(Rc<Cell<bool>>);
+
+        impl Render for Hoverable {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                let hovered = self.0.clone();
+                div().size(px(40.)).child(
+                    canvas(
+                        |bounds, window, _| {
+                            window.insert_hitbox(bounds, crate::HitboxBehavior::Normal)
+                        },
+                        move |_, hitbox, window, _| hovered.set(hitbox.is_hovered(window)),
+                    )
+                    .size_full(),
+                )
+            }
+        }
+
+        let hovered = Rc::new(Cell::new(false));
+        let window = cx.add_window({
+            let hovered = hovered.clone();
+            move |_, _| Hoverable(hovered)
+        });
+        for (x, expected) in [(100., false), (20., true), (30., true), (100., false)] {
+            move_window(window.into(), point(px(x), px(20.)), cx);
+            assert_eq!(hovered.get(), expected, "pointer at {x}");
+        }
+    }
+
+    #[gpui::test]
+    fn moving_a_window_redraws_it_when_more_than_its_position_changed(cx: &mut TestAppContext) {
+        struct Counter(Rc<Cell<usize>>);
+
+        impl Render for Counter {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                self.0.set(self.0.get() + 1);
+                Empty
+            }
+        }
+
+        let renders = Rc::new(Cell::new(0));
+        let window = cx.add_window({
+            let renders = renders.clone();
+            move |_, _| Counter(renders)
+        });
+        cx.run_until_parked();
+        let test_window = cx.platform().expect_window(window.into());
+        let bounds = window.update(cx, |_, window, _| window.bounds()).unwrap();
+        let mut drawn = renders.get();
+        let mut assert_redrawn = |change: &str, cx: &mut TestAppContext| {
+            cx.run_until_parked();
+            drawn += 1;
+            assert_eq!(renders.get(), drawn, "{change}");
+        };
+
+        // Linux reports a window that was maximized in place as a move.
+        test_window.simulate_move(bounds, Point::default());
+        assert_redrawn("the position is the same", cx);
+
+        // What the platform reports with the move differs from what the last frame was drawn for.
+        let differences: [(&str, fn(&mut Window)); 3] = [
+            ("the frame has another size", |window| {
+                window.platform_bounds.size.height += px(1.)
+            }),
+            ("the content has another size", |window| {
+                window.viewport_size.height += px(1.)
+            }),
+            ("the scale factor changed", |window| {
+                window.scale_factor += 1.
+            }),
+        ];
+        for (change, make_different) in differences {
+            window
+                .update(cx, |_, window, _| make_different(window))
+                .unwrap();
+            move_window(window.into(), Point::default(), cx);
+            assert_redrawn(change, cx);
+        }
+
+        let display_id = crate::DisplayId::new(2);
+        cx.simulate_display_added(display_id, None);
+        let moved = Bounds::new(point(px(500.), px(50.)), bounds.size);
+        window
+            .update(cx, |_, window, _| {
+                window.set_bounds(moved, Some(display_id))
+            })
+            .unwrap();
+        assert_redrawn("the display changed", cx);
+    }
+
     #[gpui::test]
     async fn test_window_opened_from_bounds_observer_uses_new_bounds(cx: &mut TestAppContext) {
         use crate::Subscription;
@@ -13301,6 +13637,49 @@ mod tests {
         assert_eq!(
             cx.update(|window, _| window.rendered_frame.scene.quads[0].background),
             crate::blue().into()
+        );
+    }
+
+    #[gpui::test]
+    fn cached_a11y_neutral_view_is_reused_while_active(cx: &mut TestAppContext) {
+        let renders = Rc::new(Cell::new(0));
+        let parent_holder: Rc<RefCell<Option<crate::Entity<FnView>>>> = Rc::default();
+        let (_, ref mut cx) = cx.add_window_view({
+            let renders = renders.clone();
+            let parent_holder = parent_holder.clone();
+            move |_, cx| {
+                let child = fn_view(cx, move |_, _| {
+                    renders.set(renders.get() + 1);
+                    div().size(px(20.)).bg(crate::red()).into_any_element()
+                });
+                let parent = fn_view(cx, move |_, _| {
+                    div()
+                        .size(px(40.))
+                        .child(cached_box(&child, 20.))
+                        .into_any_element()
+                });
+                *parent_holder.borrow_mut() = Some(parent.clone());
+                FnView(Box::new(move |_, _| cached_box(&parent, 40.)))
+            }
+        });
+        cx.simulate_accessibility_activation();
+        cx.update(|window, cx| {
+            window.refresh();
+            window.draw(cx).clear(cx);
+        });
+        let before = renders.get();
+        let tree_before =
+            cx.update(|window, _| window.last_a11y_tree_update().unwrap().nodes.len());
+        parent_holder
+            .borrow()
+            .clone()
+            .unwrap()
+            .update(cx, |_, cx| cx.notify());
+        cx.run_until_parked();
+        assert_eq!(renders.get(), before);
+        assert_eq!(
+            cx.update(|window, _| window.last_a11y_tree_update().unwrap().nodes.len()),
+            tree_before
         );
     }
 

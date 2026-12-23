@@ -54,6 +54,11 @@ harness = false
 required-features = ["test-support"]
 
 [[bench]]
+name = "animated_image"
+harness = false
+required-features = ["bench-support"]
+
+[[bench]]
 name = "atlas_upload"
 harness = false
 required-features = ["bench-support"]

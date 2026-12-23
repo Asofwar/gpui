@@ -216,6 +216,7 @@ impl A11y {
     /// of the focused element. The fix is to give the element both an
     /// `.id(...)` and a `.role(...)`.
     pub(crate) fn note_focus_without_node(&mut self, focus_id: FocusId, reason: &str) {
+        self.nodes.mutation_sequence = self.nodes.mutation_sequence.wrapping_add(1);
         if self.last_focus_without_node != Some(focus_id) {
             self.last_focus_without_node = Some(focus_id);
             log::info!(
@@ -227,6 +228,7 @@ impl A11y {
     }
 
     pub(crate) fn set_window_title(&mut self, title: impl Into<SharedString>) {
+        self.nodes.mutation_sequence = self.nodes.mutation_sequence.wrapping_add(1);
         self.window_title = Some(title.into());
     }
 
@@ -246,6 +248,10 @@ impl A11y {
         self.active_this_frame
     }
 
+    pub(super) fn mutation_sequence(&self) -> u64 {
+        self.nodes.mutation_sequence
+    }
+
     pub(crate) fn push_node(
         &mut self,
         id: NodeId,
@@ -262,6 +268,7 @@ impl A11y {
     }
 
     pub(crate) fn set_focusable(&mut self, node_id: NodeId, focus_id: FocusId) {
+        self.nodes.mutation_sequence = self.nodes.mutation_sequence.wrapping_add(1);
         let previous = self.focus_ids.insert(node_id, focus_id);
         if self.transaction_depth > 0 {
             self.undo_log
@@ -275,6 +282,7 @@ impl A11y {
         action: Action,
         listener: A11yActionListener,
     ) {
+        self.nodes.mutation_sequence = self.nodes.mutation_sequence.wrapping_add(1);
         self.action_listeners
             .entry(node_id)
             .or_default()
@@ -354,6 +362,7 @@ impl A11y {
     ///
     /// Must only be called once per frame.
     pub(crate) fn set_focus(&mut self, node_id: NodeId) {
+        self.nodes.mutation_sequence = self.nodes.mutation_sequence.wrapping_add(1);
         // A focused node must have been registered as focusable this frame.
         if !self.focus_ids.contains_key(&node_id) {
             if cfg!(debug_assertions) {
@@ -380,6 +389,7 @@ impl A11y {
     }
 
     pub(crate) fn set_active_descendant(&mut self, node_id: NodeId) {
+        self.nodes.mutation_sequence = self.nodes.mutation_sequence.wrapping_add(1);
         // The active descendant must be a descendant of the focused container,
         // not the focused node itself.
         if self.nodes.node_is_focused(node_id) {
@@ -512,6 +522,7 @@ pub(crate) struct A11yNodeBuilder {
     /// `FxHashMap<NodeId, Node>` to remove the need for `seen_ids`
     all_nodes: Vec<(NodeId, accesskit::Node)>,
     seen_ids: FxHashSet<NodeId>,
+    mutation_sequence: u64,
     /// The node that GPUI considers focused. Note that this may be different to
     /// what is reported to accesskit - see [`Self::active_descendant`]
     focus: Option<NodeId>,
@@ -531,6 +542,7 @@ impl A11yNodeBuilder {
             nodes_stack: SmallVec::new(),
             all_nodes: Vec::new(),
             seen_ids: FxHashSet::default(),
+            mutation_sequence: 0,
             focus: None,
             active_descendant: None,
             #[cfg(debug_assertions)]
@@ -546,6 +558,7 @@ impl A11yNodeBuilder {
 
     #[must_use]
     fn can_push(&mut self, id: NodeId) -> bool {
+        self.mutation_sequence = self.mutation_sequence.wrapping_add(1);
         debug_assert!(!self.ids_stack.is_empty(), "node pushed before push_root");
 
         if !self.seen_ids.insert(id) {
@@ -594,12 +607,14 @@ impl A11yNodeBuilder {
     }
 
     pub(crate) fn current_node_mut(&mut self) -> Option<&mut accesskit::Node> {
+        self.mutation_sequence = self.mutation_sequence.wrapping_add(1);
         self.nodes_stack.last_mut()
     }
 
     /// Pop the current node off the stack and finalize it into the all_nodes
     /// list.
     pub(crate) fn pop(&mut self) {
+        self.mutation_sequence = self.mutation_sequence.wrapping_add(1);
         debug_assert!(self.ids_stack.len() > 1, "pop would remove the root node");
 
         if let (Some(id), Some(node)) = (self.ids_stack.pop(), self.nodes_stack.pop()) {
@@ -649,6 +664,7 @@ impl A11yNodeBuilder {
     }
 
     pub(crate) fn set_active_descendant(&mut self, id: NodeId) {
+        self.mutation_sequence = self.mutation_sequence.wrapping_add(1);
         if self
             .active_descendant
             .is_some_and(|existing| existing != id)
@@ -666,6 +682,7 @@ impl A11yNodeBuilder {
     }
 
     pub(crate) fn set_focus(&mut self, id: NodeId) {
+        self.mutation_sequence = self.mutation_sequence.wrapping_add(1);
         if self.focus.is_some() {
             if cfg!(debug_assertions) {
                 panic!("set_focus called more than once in a single frame");

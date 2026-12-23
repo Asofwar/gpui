@@ -1,3 +1,4 @@
+use super::compact_frames::CompactFramesBuilder;
 use crate::{
     BgraImage, DefaultImageDecoder, ImageCacheError, ImageDecodeLimits, ImageDecoder, ImageFormat,
     ImageFrame, RenderImage, size,
@@ -216,13 +217,13 @@ fn decode_animated_frames<'a>(
     max_frame_bytes: u64,
 ) -> Result<RenderImage> {
     check_decoded_size(&decoder, max_frame_bytes)?;
-    let mut frames = SmallVec::new();
+    let mut frames = CompactFramesBuilder::default();
 
     for frame in decoder.into_frames() {
         match frame {
             Ok(frame) => {
                 let delay = frame.delay().into();
-                frames.push(ImageFrame::from_rgba(frame.into_buffer(), delay)?);
+                frames.push(ImageFrame::from_rgba(frame.into_buffer(), delay)?)?;
             }
             // Fail the whole image instead of showing an animation with frames missing.
             Err(image::ImageError::Limits(error)) => {
@@ -234,11 +235,10 @@ fn decode_animated_frames<'a>(
         }
     }
 
-    if frames.is_empty() {
-        anyhow::bail!("{format_name} could not be decoded: all frames failed");
-    }
-
-    Ok(RenderImage::from_frame_data(frames))
+    let frames = frames
+        .finish()
+        .with_context(|| format!("{format_name} could not be decoded: all frames failed"))?;
+    Ok(RenderImage::from_data(frames))
 }
 
 fn decode_gif_image(bytes: &[u8], max_frame_bytes: u64) -> Result<RenderImage> {
@@ -261,6 +261,46 @@ fn decode_gif_image(bytes: &[u8], max_frame_bytes: u64) -> Result<RenderImage> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use image::AnimationDecoder as _;
+
+    #[test]
+    fn decoded_gif_frames_match_the_decoders_output() -> Result<()> {
+        let mut gif = Vec::new();
+        let mut encoder = image::codecs::gif::GifEncoder::new(&mut gif);
+        for index in 0..4u8 {
+            // Every frame moves a clear square over a gradient.
+            let frame = RgbaImage::from_fn(50, 35, |x, y| {
+                let left = u32::from(index) * 10;
+                if (left..left + 10).contains(&x) && y < 10 {
+                    Rgba([0; 4])
+                } else {
+                    Rgba([x as u8 * 5, y as u8 * 7, index / 2, 255])
+                }
+            });
+            let delay = image::Delay::from_numer_denom_ms(u32::from(index) * 100 + 50, 1);
+            encoder.encode_frame(Frame::from_parts(frame, 0, 0, delay))?;
+        }
+        drop(encoder);
+
+        let expected = GifDecoder::new(Cursor::new(&gif))?
+            .into_frames()
+            .collect_frames()?;
+        let decoded = DefaultImageDecoder
+            .decode(&gif, None, ImageDecodeLimits::default())?
+            .context("GIF")?;
+        assert_eq!(decoded.frame_count(), 4);
+        for (index, frame) in expected.into_iter().enumerate() {
+            let delay = Duration::from(frame.delay());
+            assert_eq!(decoded.frame_duration(index), delay);
+            assert_eq!(decoded.size(index), size(50.into(), 35.into()));
+            let expected = frame.into_buffer().into_raw_bgra();
+            assert_eq!(decoded.pixels(index).unwrap(), expected);
+            assert_eq!(decoded.as_bytes(index).unwrap(), expected);
+        }
+        assert_eq!(decoded.size(4), Default::default());
+        assert!(decoded.as_bytes(4).is_none());
+        Ok(())
+    }
 
     #[test]
     fn dds_decodes_with_and_without_a_declared_format() {

@@ -249,6 +249,14 @@ impl PathHash {
         Self(hasher.finish())
     }
 
+    /// Derive a distinct layout scope without changing element state identity.
+    pub(crate) fn extend_with_row(self, index: usize) -> Self {
+        use std::hash::{Hash, Hasher};
+        let mut hasher = FxHasher::with_seed(self.0 as usize);
+        (usize::MAX, index).hash(&mut hasher);
+        Self(hasher.finish())
+    }
+
     /// Distinguishes layout scopes at different record nesting depths (e.g., a cached
     /// view's outer placeholder box in its parent vs. its inner root element).
     #[inline]
@@ -745,7 +753,55 @@ impl<T: ?Sized> std::ops::DerefMut for ElementBox<T> {
 /// A dynamically typed element that can be used to store any element type.
 pub struct AnyElement(ArenaBox<dyn ElementObject>);
 
+/// This decorator does not create another Drawable, layout or dispatch node.
+struct LayoutScopedRow {
+    element: ArenaBox<dyn ElementObject>,
+    index: usize,
+}
+
+impl ElementObject for LayoutScopedRow {
+    fn inner_element(&mut self) -> &mut dyn Any {
+        self.element.inner_element()
+    }
+
+    fn request_layout(&mut self, window: &mut Window, cx: &mut App) -> LayoutId {
+        window.with_layout_row(self.index, |window| self.element.request_layout(window, cx))
+    }
+
+    fn prepaint(&mut self, window: &mut Window, cx: &mut App) {
+        window.with_layout_row(self.index, |window| self.element.prepaint(window, cx));
+    }
+
+    fn paint(&mut self, window: &mut Window, cx: &mut App) {
+        self.element.paint(window, cx);
+    }
+
+    fn layout_as_root(
+        &mut self,
+        available_space: Size<AvailableSpace>,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> Size<Pixels> {
+        window.with_layout_row(self.index, |window| {
+            self.element.layout_as_root(available_space, window, cx)
+        })
+    }
+}
+
 impl AnyElement {
+    /// Attach a layout-only row scope without changing the element's identity.
+    pub(crate) fn with_layout_row(self, index: usize) -> Self {
+        Self(
+            with_element_arena(|arena| {
+                arena.alloc(|| LayoutScopedRow {
+                    element: self.0,
+                    index,
+                })
+            })
+            .map(|row| row as &mut dyn ElementObject),
+        )
+    }
+
     /// Boxes `element` into an `AnyElement`, erasing its concrete type.
     ///
     /// This always allocates and always adds a level of boxing, even when `element` is

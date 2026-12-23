@@ -73,11 +73,54 @@ struct LoadedFontKey {
     requested_weight: u16,
 }
 
+/// Hinting depends on the font instance, glyph and device pixel size, not on its subpixel
+/// placement or antialiasing mode. The original FontId identifies an immutable loaded instance.
+#[derive(Clone, PartialEq, Eq, Hash)]
+struct OutlineKey {
+    font_id: FontId,
+    glyph_id: GlyphId,
+    pixel_size: u32,
+}
+
+struct CachedOutline {
+    outline: swash::scale::outline::Outline,
+    bounds: swash::zeno::Bounds,
+}
+
+const MAX_CACHED_OUTLINES: usize = 896;
+const MAX_OUTLINE_BYTES: usize = 2 * 1024 * 1024;
+
+/// The exact bounds calculation used by Zeno for an untransformed hinted outline.
+fn hinted_outline_bounds(mut bounds: swash::zeno::Bounds, offset: Vector) -> Bounds<DevicePixels> {
+    bounds.min = (bounds.min + offset).floor();
+    bounds.max = (bounds.max + offset).ceil();
+    let width = bounds.width() as u32;
+    let height = bounds.height() as u32;
+    Bounds {
+        origin: point(
+            (bounds.min.x as i32).into(),
+            (-((bounds.min.y + height as f32) as i32)).into(),
+        ),
+        size: size(width.into(), height.into()),
+    }
+}
+
+fn upstream_subpixel_offset(params: &RenderGlyphParams) -> Vector {
+    Vector::new(
+        params.subpixel_variant.x as f32 / SUBPIXEL_VARIANTS_X as f32 / params.scale_factor,
+        params.subpixel_variant.y as f32 / SUBPIXEL_VARIANTS_Y as f32 / params.scale_factor,
+    )
+}
+
 struct CosmicTextSystemState {
     system_rendering_mode: SystemTextRenderingMode,
     font_system: FontSystem,
     scratch: ShapeBuffer,
+    shaped_text_len: usize,
     swash_scale_context: ScaleContext,
+    hinted_outlines: FxHashMap<OutlineKey, CachedOutline>,
+    hinted_outline_scratch: swash::zeno::Scratch,
+    hinted_outline_bytes: usize,
     /// Reuse the image when rasterization immediately follows measurement.
     /// A clipped glyph may never be requested for rasterization.
     pending_glyph_image: Option<(RenderGlyphParams, swash::scale::image::Image)>,
@@ -171,6 +214,108 @@ impl WeightAxis {
     }
 }
 
+fn span_metadata(font_id: FontId, right_to_left: bool) -> usize {
+    font_id.0 << 1 | usize::from(right_to_left)
+}
+
+fn span_font_id(metadata: usize) -> FontId {
+    FontId(metadata >> 1)
+}
+
+/// Records the direction of right-to-left text in its attributes. The shaped word cache of
+/// cosmic-text is keyed by text and attributes but not by direction, while mirrored characters
+/// such as brackets have different glyphs in each.
+///
+/// Font runs cover the text up to `covered_len`. The rest keeps its default attributes, since a
+/// span of its own could split a word that starts in the last run. Returns whether the line must
+/// not share shaped words with other lines, because its attributes do not fully tell direction.
+fn mark_right_to_left_spans(text: &str, covered_len: usize, attrs_list: &mut AttrsList) -> bool {
+    use unicode_bidi::BidiClass::{AL, AN, LRE, LRO, R, RLE, RLI, RLO, WS};
+
+    if text.is_ascii()
+        || !text
+            .chars()
+            .any(|ch| matches!(unicode_bidi::bidi_class(ch), R | AL | AN | RLE | RLI | RLO))
+    {
+        return false;
+    }
+
+    let bidi = unicode_bidi::BidiInfo::new(text, None);
+    let has_override = bidi
+        .original_classes
+        .iter()
+        .any(|class| matches!(class, LRE | LRO | RLE | RLO));
+    let is_isolated = has_override || covered_len < text.len();
+    let levels = shaped_levels(&bidi);
+    let mut marked = Vec::new();
+    let mut spans = attrs_list.spans_iter().peekable();
+    let mut end = 0;
+    for run in levels.chunk_by(|a, b| a.is_rtl() == b.is_rtl()) {
+        let start = end;
+        end += run.len();
+        // Without overrides, words of right-to-left letters are never shaped left to right.
+        let is_unambiguous = !is_isolated
+            && bidi.original_classes[start..end]
+                .iter()
+                .all(|class| matches!(class, R | AL | WS));
+        if run[0].is_ltr() || is_unambiguous {
+            continue;
+        }
+
+        // Оба набора диапазонов упорядочены по смещению в тексте. Один шрифт
+        // может покрывать несколько RTL-фрагментов, разделённых LTR-текстом.
+        while let Some(&(span, attrs)) = spans.peek() {
+            if span.start >= end {
+                break;
+            }
+            let range = span.start.max(start)..span.end.min(end);
+            if !range.is_empty() {
+                let mut attrs = attrs.clone();
+                attrs.metadata = span_metadata(span_font_id(attrs.metadata), true);
+                marked.push((range, attrs));
+            }
+            if span.end > end {
+                break;
+            }
+            spans.next();
+        }
+    }
+    drop(spans);
+    for (range, attrs) in marked {
+        attrs_list.add_span(range, &attrs.as_attrs());
+    }
+    is_isolated
+}
+
+/// The bidi levels cosmic-text shapes a line with, which differ from `BidiInfo::reordered_levels`
+/// in how they treat boundary neutrals.
+fn shaped_levels(bidi: &unicode_bidi::BidiInfo) -> Vec<unicode_bidi::Level> {
+    use unicode_bidi::BidiClass::{B, BN, FSI, LRE, LRI, LRO, PDF, PDI, RLE, RLI, RLO, S, WS};
+
+    let mut levels = bidi.levels.clone();
+    for paragraph in &bidi.paragraphs {
+        let mut reset_from = Some(paragraph.range.start);
+        for (offset, ch) in bidi.text[paragraph.range.clone()].char_indices() {
+            let index = paragraph.range.start + offset;
+            match bidi.original_classes[index] {
+                RLE | LRE | RLO | LRO | PDF | BN => {}
+                B | S => {
+                    let from = reset_from.take().unwrap_or(index);
+                    levels[from..index + ch.len_utf8()].fill(paragraph.level);
+                }
+                WS | FSI | LRI | RLI | PDI => {
+                    reset_from.get_or_insert(index);
+                }
+                _ => reset_from = None,
+            }
+        }
+        if let Some(from) = reset_from {
+            levels[from..paragraph.range.end].fill(paragraph.level);
+        }
+    }
+    levels
+}
+
 /// The weight the caller asked for, as cosmic-text stores weights, within the
 /// 1 to 1000 OpenType allows, so a weight from outside that range can't load
 /// a font of its own.
@@ -191,7 +336,7 @@ struct FontMatchProperties {
 impl FontMatchProperties {
     fn attributes<'a>(&'a self, font_id: FontId, family_name: &'a str) -> Attrs<'a> {
         Attrs::new()
-            .metadata(font_id.0)
+            .metadata(span_metadata(font_id, false))
             .family(Family::Name(family_name))
             .stretch(self.stretch)
             .style(self.style)
@@ -244,7 +389,11 @@ impl CosmicTextSystem {
             system_rendering_mode: SystemTextRenderingMode::default(),
             font_system,
             scratch: ShapeBuffer::default(),
+            shaped_text_len: 0,
             swash_scale_context: ScaleContext::new(),
+            hinted_outlines: FxHashMap::default(),
+            hinted_outline_scratch: swash::zeno::Scratch::new(),
+            hinted_outline_bytes: 0,
             pending_glyph_image: None,
             loaded_fonts: Vec::new(),
             loaded_font_ids_by_key: FxHashMap::default(),
@@ -265,7 +414,11 @@ impl CosmicTextSystem {
             system_rendering_mode: SystemTextRenderingMode::default(),
             font_system,
             scratch: ShapeBuffer::default(),
+            shaped_text_len: 0,
             swash_scale_context: ScaleContext::new(),
+            hinted_outlines: FxHashMap::default(),
+            hinted_outline_scratch: swash::zeno::Scratch::new(),
+            hinted_outline_bytes: 0,
             pending_glyph_image: None,
             loaded_fonts: Vec::new(),
             loaded_font_ids_by_key: FxHashMap::default(),
@@ -594,6 +747,8 @@ impl CosmicTextSystemState {
 
     #[profiling::function]
     fn add_fonts(&mut self, fonts: Vec<Cow<'static, [u8]>>) -> Result<()> {
+        self.font_system.shape_run_cache = Default::default();
+        self.shaped_text_len = 0;
         self.font_ids_by_family_cache.clear();
         let db = self.font_system.db_mut();
         for bytes in fonts {
@@ -903,7 +1058,66 @@ impl CosmicTextSystemState {
         charmap.and_then(|charmap| charmap.map(font, ch))
     }
 
+    fn prepare_hinted_outline(&mut self, params: &RenderGlyphParams) -> Result<Option<OutlineKey>> {
+        // Color glyphs and bitmap strikes keep their existing selection and rendering path.
+        if params.is_emoji {
+            return Ok(None);
+        }
+        let pixel_size = f32::from(params.font_size) * params.scale_factor;
+        let key = OutlineKey {
+            font_id: params.font_id,
+            glyph_id: params.glyph_id,
+            pixel_size: pixel_size.to_bits(),
+        };
+        if self.hinted_outlines.contains_key(&key) {
+            return Ok(Some(key));
+        }
+
+        let loaded_font = &self.loaded_fonts[params.font_id.0];
+        let mut scaler = self
+            .swash_scale_context
+            .builder(loaded_font.font.as_swash())
+            .size(pixel_size)
+            .hint(true)
+            .normalized_coords(&loaded_font.coords)
+            .build();
+        // A font with embedded bitmaps might select one at this exact size. Keep its whole
+        // existing path rather than accidentally preferring an outline over the strike.
+        if scaler.has_bitmaps() {
+            return Ok(None);
+        }
+        let glyph = params.glyph_id.0.try_into()?;
+        let Some(outline) = scaler.scale_outline(glyph) else {
+            return Ok(None);
+        };
+        let bytes =
+            std::mem::size_of_val(outline.points()) + std::mem::size_of_val(outline.verbs()) + 128;
+        if bytes > MAX_OUTLINE_BYTES {
+            return Ok(None);
+        }
+        if self.hinted_outlines.len() >= MAX_CACHED_OUTLINES
+            || self.hinted_outline_bytes + bytes > MAX_OUTLINE_BYTES
+        {
+            self.hinted_outlines.clear();
+            self.hinted_outline_bytes = 0;
+        }
+        let bounds =
+            self.hinted_outline_scratch
+                .bounds(outline.path(), swash::zeno::Style::default(), None);
+        self.hinted_outlines
+            .insert(key.clone(), CachedOutline { outline, bounds });
+        self.hinted_outline_bytes += bytes;
+        Ok(Some(key))
+    }
+
     fn raster_bounds(&mut self, params: &RenderGlyphParams) -> Result<Bounds<DevicePixels>> {
+        if let Some(key) = self.prepare_hinted_outline(params)? {
+            return Ok(hinted_outline_bounds(
+                self.hinted_outlines[&key].bounds,
+                upstream_subpixel_offset(params),
+            ));
+        }
+
         let Some(image) = self.render_glyph_image(params)? else {
             return Ok(Bounds::default());
         };
@@ -927,6 +1141,35 @@ impl CosmicTextSystemState {
             anyhow::bail!("glyph bounds are empty");
         }
 
+        if let Some(key) = self.prepare_hinted_outline(params)? {
+            let cached = &self.hinted_outlines[&key];
+            let offset = upstream_subpixel_offset(params);
+            let format = if params.subpixel_rendering {
+                Format::subpixel_bgra()
+            } else {
+                Format::Alpha
+            };
+            let mut data = Vec::new();
+            let placement = swash::zeno::Mask::with_scratch(
+                cached.outline.path(),
+                &mut self.hinted_outline_scratch,
+            )
+            .format(format)
+            .origin(swash::zeno::Origin::BottomLeft)
+            .offset(offset)
+            .render_offset(offset)
+            .inspect(|fmt, w, h| data.resize(fmt.buffer_size(w, h), 0))
+            .render_into(&mut data, None);
+            let size = size(placement.width.into(), placement.height.into());
+            if size == glyph_bounds.size {
+                if params.subpixel_rendering {
+                    for pixel in data.chunks_exact_mut(4) {
+                        pixel.swap(0, 2);
+                    }
+                }
+                return Ok((size, data));
+            }
+        }
         let mut image = match self.pending_glyph_image.take_if(|(key, _)| key == params) {
             Some((_, image)) => image,
             None => self
@@ -968,10 +1211,7 @@ impl CosmicTextSystemState {
         let font_ref = loaded_font.font.as_swash();
         let pixel_size = f32::from(params.font_size);
 
-        let subpixel_offset = Vector::new(
-            params.subpixel_variant.x as f32 / SUBPIXEL_VARIANTS_X as f32 / params.scale_factor,
-            params.subpixel_variant.y as f32 / SUBPIXEL_VARIANTS_Y as f32 / params.scale_factor,
-        );
+        let subpixel_offset = upstream_subpixel_offset(params);
 
         let mut scaler = self
             .swash_scale_context
@@ -1173,6 +1413,28 @@ impl CosmicTextSystemState {
         font_runs: &[FontRun],
     ) -> LineLayout {
         let mut attrs_list = AttrsList::new(&Attrs::new());
+        let eligible = text.bytes().all(|byte| matches!(byte, b' '..=b'~'));
+        if eligible {
+            let mut lengths = SmallVec::<[(FontId, usize); 4]>::new();
+            for run in font_runs.iter().filter(|run| run.len != 0) {
+                if let Some((_, length)) = lengths.iter_mut().find(|(id, _)| *id == run.font_id) {
+                    *length += run.len;
+                } else {
+                    lengths.push((run.font_id, run.len));
+                }
+            }
+            if lengths.iter().map(|(_, length)| *length).sum::<usize>() == text.len()
+                && lengths
+                    .iter()
+                    .all(|(font_id, _)| self.font_match_properties(*font_id).is_some())
+                && let Some((font_id, _)) = lengths.into_iter().max_by_key(|(_, length)| *length)
+                && let Some(properties) = self.font_match_properties(font_id)
+            {
+                attrs_list = AttrsList::new(
+                    &properties.attributes(font_id, &properties.primary_family_name),
+                );
+            }
+        }
         let mut offs = 0;
         let mut max_ascent = 0.0f32;
         let mut max_descent = 0.0f32;
@@ -1236,6 +1498,18 @@ impl CosmicTextSystemState {
             offs = run_end;
         }
 
+        // Keep the previous partial-span test before direction tagging, because the tags are
+        // only for cache differentiation and must not change layout's run ordering criterion.
+        let has_partial_span = attrs_list
+            .spans_iter()
+            .next()
+            .is_some_and(|(range, _)| *range != (0..text.len()));
+        let isolated = mark_right_to_left_spans(text, offs, &mut attrs_list);
+        // The upstream renderer did not retain shape-run cache state. Retain it only for
+        // completely covered printable ASCII; all other lines run with an isolated short-lived
+        // cache, and ambiguous RTL spans are marked above to avoid cross-direction hits.
+        let saved = (!eligible || isolated || offs != text.len())
+            .then(|| std::mem::take(&mut self.font_system.shape_run_cache));
         let mut line = ShapeLine::new(
             &mut self.font_system,
             text,
@@ -1243,13 +1517,22 @@ impl CosmicTextSystemState {
             cosmic_text::Shaping::Advanced,
             4,
         );
+        if let Some(saved) = saved {
+            self.font_system.shape_run_cache = saved;
+        } else {
+            const TRIM_AT: usize = 32 * 1024;
+            self.shaped_text_len = self.shaped_text_len.saturating_add(text.len());
+            if text.len() > TRIM_AT {
+                self.font_system.shape_run_cache = Default::default();
+                self.shaped_text_len = 0;
+            } else if self.shaped_text_len > TRIM_AT {
+                self.font_system.shape_run_cache.trim(0);
+                self.shaped_text_len = 0;
+            }
+        }
         let line_is_rtl = line.rtl;
         // Even a single partial span can split a word from the default attributes.
-        if attrs_list
-            .spans_iter()
-            .next()
-            .is_some_and(|(range, _)| *range != (0..text.len()))
-        {
+        if has_partial_span {
             order_runs_in_rtl_words(&mut line);
         }
         let mut layout_lines = Vec::with_capacity(1);
@@ -1302,7 +1585,7 @@ impl CosmicTextSystemState {
 
         let mut runs: Vec<ShapedRun> = Vec::new();
         for glyph in &layout.glyphs {
-            let mut font_id = FontId(glyph.metadata);
+            let mut font_id = span_font_id(glyph.metadata);
             let mut loaded_font = self.loaded_font(font_id);
             if loaded_font.font.id() != glyph.font_id
                 || (loaded_font.weight_axis.is_some() && loaded_font.weight != glyph.font_weight)
@@ -2021,6 +2304,214 @@ mod tests {
         assert!(bounds.origin.y < 0.);
         assert!(bounds.size.width > 0.);
         assert!(bounds.size.width < system.advance(id, glyph)?.width);
+        Ok(())
+    }
+
+    #[test]
+    fn hinted_outline_cache_matches_legacy_swash_at_every_subpixel_variant() -> Result<()> {
+        let system = text_system()?;
+        let font_id = system.font_id(&gpui::font("IBM Plex Sans"))?;
+        let glyph_id = system.glyph_for_char(font_id, 'g').context("missing g")?;
+        for scale_factor in [1.0, 1.5, 2.0] {
+            system.0.write().hinted_outlines.clear();
+            for subpixel_rendering in [false, true] {
+                for subpixel_x in 0..SUBPIXEL_VARIANTS_X {
+                    let params = RenderGlyphParams {
+                        font_id,
+                        glyph_id,
+                        font_size: gpui::px(15.0),
+                        subpixel_variant: point(subpixel_x, 0),
+                        scale_factor,
+                        is_emoji: false,
+                        subpixel_rendering,
+                        dilation: 0,
+                    };
+                    let mut expected = system
+                        .0
+                        .write()
+                        .render_glyph_image(&params)?
+                        .context("no outline")?;
+                    let expected_bounds = Bounds {
+                        origin: point(
+                            expected.placement.left.into(),
+                            (-expected.placement.top).into(),
+                        ),
+                        size: size(
+                            expected.placement.width.into(),
+                            expected.placement.height.into(),
+                        ),
+                    };
+                    let bounds = system.glyph_raster_bounds(&params)?;
+                    assert_eq!(bounds, expected_bounds, "{params:?}");
+                    if subpixel_rendering {
+                        for pixel in expected.data.chunks_exact_mut(4) {
+                            pixel.swap(0, 2);
+                        }
+                    }
+                    assert_eq!(
+                        system.rasterize_glyph(&params, bounds)?,
+                        (bounds.size, expected.data),
+                        "{params:?}"
+                    );
+                    assert_eq!(
+                        system.0.read().hinted_outlines.len(),
+                        1,
+                        "same hinted shape"
+                    );
+                }
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn hinted_outline_cache_stays_bounded_and_can_recreate_evicted_shapes() -> Result<()> {
+        let system = text_system()?;
+        let font_id = system.font_id(&gpui::font("IBM Plex Sans"))?;
+        let first = RenderGlyphParams {
+            font_id,
+            glyph_id: system.glyph_for_char(font_id, 'g').context("missing g")?,
+            font_size: gpui::px(14.0),
+            subpixel_variant: point(1, 0),
+            scale_factor: 1.0,
+            is_emoji: false,
+            subpixel_rendering: false,
+            dilation: 0,
+        };
+        let bounds = system.glyph_raster_bounds(&first)?;
+        let expected = system.rasterize_glyph(&first, bounds)?;
+        for size in 12..24 {
+            for ch in '!'..='~' {
+                let Some(glyph_id) = system.glyph_for_char(font_id, ch) else {
+                    continue;
+                };
+                let params = RenderGlyphParams {
+                    font_size: gpui::px(size as f32),
+                    glyph_id,
+                    ..first.clone()
+                };
+                system.glyph_raster_bounds(&params)?;
+                let state = system.0.read();
+                assert!(state.hinted_outlines.len() <= MAX_CACHED_OUTLINES);
+                assert!(state.hinted_outline_bytes <= MAX_OUTLINE_BYTES);
+            }
+        }
+        assert_eq!(system.glyph_raster_bounds(&first)?, bounds);
+        assert_eq!(system.rasterize_glyph(&first, bounds)?, expected);
+        Ok(())
+    }
+
+    #[test]
+    fn mixed_ascii_lines_reuse_the_words_of_their_main_font() -> Result<()> {
+        let system = text_system()?;
+        system.add_fonts(vec![Cow::Borrowed(LILEX)])?;
+        let main = system.font_id(&gpui::font("IBM Plex Sans"))?;
+        let other = system.font_id(&gpui::font("Lilex"))?;
+        let run = |len, font_id| FontRun { len, font_id };
+        let line = system.layout_line("Name: first", gpui::px(14.), &[run(5, other), run(6, main)]);
+        assert!(line.runs.iter().any(|run| run.font_id == other));
+        assert!(line.runs.iter().any(|run| run.font_id == main));
+        system.layout_line("second code", gpui::px(14.), &[run(7, main), run(4, other)]);
+        let mut state = system.0.write();
+        let properties = state.font_match_properties(main).unwrap();
+        let attrs = properties.attributes(main, &properties.primary_family_name);
+        for word in ["first", "second"] {
+            let key = cosmic_text::ShapeRunKey {
+                text: word.to_string(),
+                default_attrs: cosmic_text::AttrsOwned::new(&attrs),
+                attrs_spans: Vec::new(),
+            };
+            assert!(
+                state.font_system.shape_run_cache.get(&key).is_some(),
+                "{word}"
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn mixed_ascii_word_keeps_the_fonts_of_each_part() -> Result<()> {
+        let system = text_system()?;
+        system.add_fonts(vec![Cow::Borrowed(LILEX)])?;
+        let a = system.font_id(&gpui::font("IBM Plex Sans"))?;
+        let b = system.font_id(&gpui::font("Lilex"))?;
+        for split in 1..5 {
+            let runs = [
+                FontRun {
+                    font_id: a,
+                    len: split,
+                },
+                FontRun {
+                    font_id: b,
+                    len: 5 - split,
+                },
+            ];
+            let layout = system.layout_line("hello", gpui::px(14.), &runs);
+            let fonts = layout
+                .runs
+                .iter()
+                .map(|run| (run.font_id, run.glyphs[0].index))
+                .collect::<Vec<_>>();
+            assert_eq!(fonts, [(a, 0), (b, split)]);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn upstream_ascii_shape_cache_trims_and_clears_on_font_changes() -> Result<()> {
+        let system = text_system()?;
+        let font_id = system.font_id(&gpui::font("IBM Plex Sans"))?;
+        let is_cached = |word: &str| {
+            let mut state = system.0.write();
+            let properties = state.font_match_properties(font_id).unwrap();
+            let attrs = properties.attributes(font_id, &properties.primary_family_name);
+            let key = cosmic_text::ShapeRunKey {
+                text: word.to_string(),
+                default_attrs: cosmic_text::AttrsOwned::new(&attrs),
+                attrs_spans: Vec::new(),
+            };
+            state.font_system.shape_run_cache.get(&key).is_some()
+        };
+        layout_text(&system, "first")?;
+        assert!(is_cached("first"));
+        for n in 0..8000 {
+            layout_text(&system, &format!("line {n} of text"))?;
+        }
+        assert!(is_cached("text"));
+        assert!(!is_cached("first"));
+        system.add_fonts(vec![Cow::Borrowed(LILEX)])?;
+        assert!(!is_cached("text"));
+        layout_text(&system, "word")?;
+        assert!(is_cached("word"));
+        // Isolating a non-ASCII line must not discard the earlier ASCII cache.
+        layout_text(&system, "مرحبا")?;
+        assert!(is_cached("word"));
+        Ok(())
+    }
+
+    #[test]
+    fn ascii_cache_does_not_change_mirrored_brackets_in_rtl_text() -> Result<()> {
+        let system = text_system()?;
+        system.add_fonts(vec![Cow::Borrowed(include_bytes!(
+            "../../gpui_visual_tests/fonts/noto/NotoSansHebrew-Regular.ttf"
+        ))])?;
+        let font_id = system.font_id(&Font {
+            fallbacks: Some(FontFallbacks::from_fonts(vec!["Noto Sans Hebrew".into()])),
+            ..gpui::font("IBM Plex Sans")
+        })?;
+        let bracket = |text: &str| {
+            let runs = [FontRun {
+                len: text.len(),
+                font_id,
+            }];
+            let layout = system.layout_line(text, gpui::px(16.), &runs);
+            let index = text.find('(').unwrap();
+            let mut glyphs = layout.runs.iter().flat_map(|run| &run.glyphs);
+            glyphs.find(|glyph| glyph.index == index).unwrap().id
+        };
+        let ltr = bracket("a ( b");
+        assert_ne!(ltr, bracket("\u{05d0} ( \u{05d1}"));
+        assert_eq!(ltr, bracket("a ( b"));
         Ok(())
     }
 

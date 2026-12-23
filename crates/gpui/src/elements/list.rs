@@ -22,11 +22,13 @@ type RenderItemFn = dyn FnMut(usize, &mut Window, &mut App) -> AnyElement + 'sta
 /// Construct a new list element
 pub fn list(
     state: ListState,
-    render_item: impl FnMut(usize, &mut Window, &mut App) -> AnyElement + 'static,
+    mut render_item: impl FnMut(usize, &mut Window, &mut App) -> AnyElement + 'static,
 ) -> List {
     List {
         state,
-        render_item: Box::new(render_item),
+        render_item: Box::new(move |index, window, cx| {
+            render_item(index, window, cx).with_layout_row(index)
+        }),
         style: StyleRefinement::default(),
         sizing_behavior: ListSizingBehavior::default(),
     }

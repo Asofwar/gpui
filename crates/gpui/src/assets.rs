@@ -12,6 +12,8 @@ use std::{
     time::Duration,
 };
 
+#[cfg(feature = "image")]
+mod compact_frames;
 mod image;
 #[cfg(feature = "image")]
 mod image_adapter;
@@ -215,7 +217,14 @@ pub struct RenderImage {
     /// The parsed SVG this image was rasterized from, if any, so it can be
     /// rasterized again at the size it is painted at.
     pub(crate) svg: Option<Arc<ParsedSvg>>,
-    data: SmallVec<[ImageFrame; 1]>,
+    data: ImageData,
+}
+
+enum ImageData {
+    Frames(SmallVec<[ImageFrame; 1]>),
+    /// Decoded frames that are expanded when they are read.
+    #[cfg(feature = "image")]
+    Animation(Box<compact_frames::CompactFrames>),
 }
 
 impl PartialEq for RenderImage {
@@ -235,10 +244,10 @@ impl Eq for RenderImage {}
 impl RenderImage {
     /// Create a still image or animation in playback order.
     pub fn from_frames(data: impl IntoIterator<Item = ImageFrame>) -> Self {
-        Self::from_frame_data(data.into_iter().collect())
+        Self::from_data(ImageData::Frames(data.into_iter().collect()))
     }
 
-    fn from_frame_data(data: SmallVec<[ImageFrame; 1]>) -> Self {
+    fn from_data(data: ImageData) -> Self {
         Self {
             id: ImageId::next(),
             scale_factor: 1.0,
@@ -256,15 +265,33 @@ impl RenderImage {
 
     /// Convert this image into a byte slice.
     pub fn as_bytes(&self, frame_index: usize) -> Option<&[u8]> {
-        self.data.get(frame_index).map(ImageFrame::as_bytes)
+        match &self.data {
+            ImageData::Frames(frames) => frames.get(frame_index).map(ImageFrame::as_bytes),
+            #[cfg(feature = "image")]
+            ImageData::Animation(frames) => frames.as_bytes(frame_index),
+        }
+    }
+
+    /// The pixels of a frame for a single use, such as an atlas upload.
+    pub(crate) fn pixels(&self, frame_index: usize) -> Option<Cow<'_, [u8]>> {
+        match &self.data {
+            #[cfg(feature = "image")]
+            ImageData::Animation(frames) => frames.pixels(frame_index),
+            ImageData::Frames(_) => self.as_bytes(frame_index).map(Cow::Borrowed),
+        }
+    }
+
+    fn frame_size(&self, frame_index: usize) -> Option<Size<DevicePixels>> {
+        match &self.data {
+            ImageData::Frames(frames) => frames.get(frame_index).map(ImageFrame::size),
+            #[cfg(feature = "image")]
+            ImageData::Animation(frames) => (frame_index < frames.len()).then(|| frames.size()),
+        }
     }
 
     /// Get the size of this image, in pixels.
     pub fn size(&self, frame_index: usize) -> Size<DevicePixels> {
-        self.data
-            .get(frame_index)
-            .map(ImageFrame::size)
-            .unwrap_or_default()
+        self.frame_size(frame_index).unwrap_or_default()
     }
 
     /// Get the size of this image, in pixels for display, adjusted for the scale factor.
@@ -275,15 +302,21 @@ impl RenderImage {
 
     /// Get the delay of this frame from the previous
     pub fn frame_duration(&self, frame_index: usize) -> Duration {
-        self.data
-            .get(frame_index)
-            .map(|frame| frame.delay)
-            .unwrap_or(Duration::from_millis(100))
+        let delay = match &self.data {
+            ImageData::Frames(frames) => frames.get(frame_index).map(|frame| frame.delay),
+            #[cfg(feature = "image")]
+            ImageData::Animation(frames) => frames.delay(frame_index),
+        };
+        delay.unwrap_or(Duration::from_millis(100))
     }
 
     /// Get the number of frames for this image.
     pub fn frame_count(&self) -> usize {
-        self.data.len()
+        match &self.data {
+            ImageData::Frames(frames) => frames.len(),
+            #[cfg(feature = "image")]
+            ImageData::Animation(frames) => frames.len(),
+        }
     }
 }
 
@@ -291,7 +324,7 @@ impl fmt::Debug for RenderImage {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("ImageData")
             .field("id", &self.id)
-            .field("size", &self.data.first().map(ImageFrame::size))
+            .field("size", &self.frame_size(0))
             .finish()
     }
 }

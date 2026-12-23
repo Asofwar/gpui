@@ -59,7 +59,14 @@ impl Window {
                     && window.outer_groups_match(recording.record)
                     && !window.dirty_views.contains(&entity_id)
                     && !window.refreshing
-                    && !window.is_a11y_active()
+                    && (!window.is_a11y_active()
+                        || window
+                            .rendered_frame
+                            .records
+                            .get(recording.record)
+                            .is_some_and(|record| {
+                                record.a11y_neutral && record.a11y_focus == window.focus
+                            }))
                 {
                     window.reuse_prepaint_record(recording.record);
                     cx.replay_accessed_entities(&recording.accessed_entities);
