@@ -5,14 +5,16 @@
 //! `paint_operations`, `dispatch_nodes`, `element_states`, `layout_scopes`) live directly
 //! on [`FrameRecord`]; rare lanes (`line_layouts`, `tooltip_requests`, `deferred_draws`,
 //! `input_handlers`, `cursor_styles`, `tab_stops`, `painted_images`,
-//! `window_control_hitboxes`, `native_view_hitboxes`, `debug_bounds`) live in
-//! [`FxHashMap`]s so empty views pay zero bytes and absent lanes skip in O(1).
+//! `window_control_hitboxes`, `native_view_hitboxes`, `prepainted_a11y`, `painted_a11y`,
+//! `debug_bounds`) live in [`FxHashMap`]s so empty views pay zero bytes and absent lanes
+//! skip in O(1).
 
 #[cfg(any(test, feature = "inspector", debug_assertions))]
 use super::Hitbox;
 use super::{
     AnyMouseListener, CompactSlotMap, CursorStyleRequest, HitboxId, ImageTileKey,
     PlatformInputHandler, RecordedHitbox, TooltipRequest,
+    a11y::{PaintedA11y, PrepaintedA11y},
     tab_stop::{TabStopMap, TabStopOperation},
 };
 use crate::{
@@ -199,6 +201,8 @@ struct SparseMapRetention {
     native_view_hitboxes: BufferRetention,
     outer_groups: BufferRetention,
     drag_over_hover: BufferRetention,
+    prepainted_a11y: BufferRetention,
+    painted_a11y: BufferRetention,
     #[cfg(any(test, feature = "test-support"))]
     debug_bounds: BufferRetention,
 }
@@ -638,6 +642,8 @@ pub(crate) struct FrameRecords {
     native_view_hitboxes: SparseMap<SmallVec<[(u32, (NativeViewId, usize)); 1]>>,
     outer_groups: SparseMap<SmallVec<[OuterGroupBinding; 1]>>,
     drag_over_hover: SparseMap<DragOverHoverBindings>,
+    prepainted_a11y: SparseMap<PrepaintedA11y>,
+    painted_a11y: SparseMap<PaintedA11y>,
     #[cfg(any(test, feature = "test-support"))]
     debug_bounds: SparseMap<Vec<(String, Bounds<Pixels>)>>,
     sparse_retention: SparseMapRetention,
@@ -682,6 +688,8 @@ impl Default for FrameRecords {
             native_view_hitboxes: SparseMap::with_hasher(FxBuildHasher),
             outer_groups: SparseMap::with_hasher(FxBuildHasher),
             drag_over_hover: SparseMap::with_hasher(FxBuildHasher),
+            prepainted_a11y: SparseMap::with_hasher(FxBuildHasher),
+            painted_a11y: SparseMap::with_hasher(FxBuildHasher),
             #[cfg(any(test, feature = "test-support"))]
             debug_bounds: SparseMap::with_hasher(FxBuildHasher),
             sparse_retention: SparseMapRetention::default(),
@@ -1115,6 +1123,14 @@ impl FrameRecords {
             &mut self.drag_over_hover,
             &mut self.sparse_retention.drag_over_hover,
         );
+        shrink_sparse_map(
+            &mut self.prepainted_a11y,
+            &mut self.sparse_retention.prepainted_a11y,
+        );
+        shrink_sparse_map(
+            &mut self.painted_a11y,
+            &mut self.sparse_retention.painted_a11y,
+        );
         #[cfg(any(test, feature = "test-support"))]
         shrink_sparse_map(
             &mut self.debug_bounds,
@@ -1143,6 +1159,9 @@ impl FrameRecords {
         }
         if !self.drag_over_hover.is_empty() {
             self.drag_over_hover.remove(&id);
+        }
+        if !self.painted_a11y.is_empty() {
+            self.painted_a11y.remove(&id);
         }
         #[cfg(any(test, feature = "test-support"))]
         if !self.debug_bounds.is_empty() {
@@ -1223,6 +1242,9 @@ impl FrameRecords {
         }
         if !self.native_view_hitboxes.is_empty() {
             self.native_view_hitboxes.remove(&id);
+        }
+        if !self.prepainted_a11y.is_empty() {
+            self.prepainted_a11y.remove(&id);
         }
         self.clear_paint_sparse_lanes(id);
 
@@ -1391,6 +1413,31 @@ impl FrameRecords {
 
     pub(super) fn push_painted_image(&mut self, key: ImageTileKey) {
         Self::sparse_entry(&mut self.painted_images, self.current).push(key);
+    }
+
+    /// Stores what prepainting `id` added to the accessibility tree.
+    pub(super) fn set_prepainted_a11y(&mut self, id: FrameRecordId, prepainted: PrepaintedA11y) {
+        if !prepainted.is_empty() {
+            self.prepainted_a11y.insert(id, prepainted);
+        }
+    }
+
+    /// Adds a listener to the last frame.
+    pub(super) fn add_root_a11y_listener(&mut self, listener: super::a11y::A11yListener) {
+        Self::sparse_entry(&mut self.painted_a11y, self.root)
+            .listeners
+            .push(listener);
+    }
+
+    pub(super) fn prepainted_a11y(&self, id: FrameRecordId) -> Option<&PrepaintedA11y> {
+        self.prepainted_a11y.get(&id)
+    }
+
+    /// Stores what painting `id` added for the nodes of the accessibility tree.
+    pub(super) fn set_painted_a11y(&mut self, id: FrameRecordId, painted: PaintedA11y) {
+        if !painted.is_empty() {
+            self.painted_a11y.insert(id, painted);
+        }
     }
 
     pub(crate) fn push_window_control_hitbox(&mut self, area: WindowControlArea, hitbox: HitboxId) {
@@ -1763,6 +1810,55 @@ impl FrameRecords {
             },
         )
         .is_continue()
+    }
+
+    /// Calls `visit` with what `id` and the records nested in it added to the accessibility
+    /// tree, nested records first, until it returns `false`. Returns whether it never did.
+    pub(super) fn all_prepainted_a11y<'a>(
+        &'a self,
+        id: FrameRecordId,
+        visit: &mut impl FnMut(&'a PrepaintedA11y) -> bool,
+    ) -> bool {
+        self.records.get(id).is_none_or(|record| {
+            record
+                .prepaint_children
+                .iter()
+                .all(|child| self.all_prepainted_a11y(child.record, visit))
+        }) && self.prepainted_a11y.get(&id).is_none_or(visit)
+    }
+
+    /// The accessibility node with the given id in the last frame.
+    #[cfg(not(target_family = "wasm"))]
+    pub(super) fn a11y_node(&self, id: accesskit::NodeId) -> Option<&super::a11y::A11yNode> {
+        self.prepainted_a11y
+            .values()
+            .flat_map(|prepainted| &prepainted.nodes)
+            .find(|node| node.id == id)
+    }
+
+    /// Whether the element of the node is painted, with its mouse listeners.
+    #[cfg(not(target_family = "wasm"))]
+    pub(super) fn is_a11y_node_painted(&self, id: accesskit::NodeId) -> bool {
+        self.painted_a11y
+            .values()
+            .any(|painted| painted.nodes.contains(&id))
+    }
+
+    /// The listeners for accessibility actions on the given node.
+    #[cfg(not(target_family = "wasm"))]
+    pub(super) fn a11y_listeners(
+        &self,
+        id: accesskit::NodeId,
+    ) -> impl Iterator<Item = &super::a11y::A11yListener> {
+        let prepainted = self
+            .prepainted_a11y
+            .values()
+            .map(|prepainted| &prepainted.listeners);
+        let painted = self.painted_a11y.values().map(|painted| &painted.listeners);
+        prepainted
+            .chain(painted)
+            .flatten()
+            .filter(move |listener| listener.node_id == id)
     }
 
     pub(crate) fn deferred_draws_in(&self, id: FrameRecordId, out: &mut Vec<DeferredDrawId>) {

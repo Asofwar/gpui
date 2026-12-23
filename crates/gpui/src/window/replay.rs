@@ -46,6 +46,9 @@ struct ViewCacheKey {
     font_generation: usize,
     /// Whether the view is inside the focused element, which decides its `in_focus` styles.
     within_focused: bool,
+    /// See [`A11y::within_focused_node`](super::a11y::A11y::within_focused_node). It is `None`
+    /// without assistive technology, so that a view gets its nodes when some connects.
+    a11y_within_focused_node: Option<bool>,
 }
 
 impl Window {
@@ -116,6 +119,7 @@ impl Window {
                             .dispatch_tree
                             .active_path_contains_focus(focused)
                     }),
+                    a11y_within_focused_node: window.a11y.within_focused_node(),
                 };
 
                 if let Some(recording) = slot.as_ref()
@@ -125,7 +129,6 @@ impl Window {
                     && !window.refreshing
                     // What the recording deferred must not be drawn.
                     && !window.in_invisible_element
-                    && !window.is_a11y_active()
                     && !window.is_view_dirty(entity_id)
                     && recording.deferred_parent_depth.is_none_or(|depth| {
                         depth == window.rendered_frame.records.depth() as u32
@@ -138,6 +141,8 @@ impl Window {
                                     .map(|group| group.contains_mouse)
                             })
                     })
+                    // Last, because it adds the nodes to the frame.
+                    && window.reuse_a11y_nodes(recording.record)
                 {
                     window.reuse_prepaint_record(recording.record);
                     cx.replay_accessed_entities(&recording.accessed_entities);

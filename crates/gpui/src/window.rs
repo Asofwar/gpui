@@ -5051,6 +5051,7 @@ impl Window {
         // Elements may move focus after the focused one was already prepainted.
         let focus_missed_by_frame =
             self.focus != focus_at_draw_start && self.focus != self.rendered_frame.focus;
+        let focus_missed_by_a11y = self.a11y.take_focus_outdated();
         // Focus listeners may refresh the window again.
         self.refreshing = false;
         let focus_before_listeners =
@@ -5062,7 +5063,7 @@ impl Window {
         // its active panel). `Window::focus` doesn't refresh while a draw is in progress, so
         // schedule another frame here to render the new focus state and dispatch the
         // resulting focus events.
-        if focus_missed_by_frame || self.focus != focus_before_listeners {
+        if focus_missed_by_frame || focus_missed_by_a11y || self.focus != focus_before_listeners {
             self.refresh();
         }
         self.needs_present.set(true);
@@ -5439,7 +5440,9 @@ impl Window {
                 Default::default()
             };
             // clear the builder state regardless
-            let tree_update = self.a11y.end_frame(frame_info);
+            let tree_update = self
+                .a11y
+                .end_frame(&mut self.rendered_frame.records, frame_info);
 
             if should_send_a11y_update {
                 log::debug!(
@@ -5574,6 +5577,7 @@ impl Window {
                         .dispatch_tree
                         .set_active_node(parent_node);
                     let layout_start = self.text_system.layout_index();
+                    let a11y_start = self.a11y.begin_record(self.focus);
                     let record_id = self.rendered_frame.records.begin_standalone_prepaint();
                     let ((), accessed_entities) = cx.detect_accessed_entities(|cx| {
                         self.with_rendered_view(current_view, |window| {
@@ -5598,6 +5602,7 @@ impl Window {
                         record_id,
                         layout_start..self.text_system.layout_index(),
                     );
+                    self.record_prepainted_a11y(record_id, a11y_start);
                     let deferred_draw = &mut self.rendered_frame.deferred_draws[draw_id];
                     deferred_draw.record = Some(record_id);
                     deferred_draw.accessed_entities = accessed_entities;
@@ -5723,13 +5728,24 @@ impl Window {
         f: impl FnOnce(&mut Self) -> R,
     ) -> (FrameRecordId, R) {
         let layout_start = self.text_system.layout_index();
+        let a11y_start = self.a11y.begin_record(self.focus);
         let id = self.rendered_frame.records.begin_prepaint();
         let result = f(self);
         self.rendered_frame.records.end_record();
         self.rendered_frame
             .records
             .push_line_layouts(id, layout_start..self.text_system.layout_index());
+        self.record_prepainted_a11y(id, a11y_start);
         (id, result)
+    }
+
+    fn record_prepainted_a11y(&mut self, id: FrameRecordId, start: Option<a11y::A11yRecordStart>) {
+        if let Some(start) = start {
+            let prepainted = self.a11y.finish_prepaint(start, self.focus);
+            self.rendered_frame
+                .records
+                .set_prepainted_a11y(id, prepainted);
+        }
     }
 
     #[inline]
@@ -5739,18 +5755,45 @@ impl Window {
         f: impl FnOnce(&mut Self) -> R,
     ) -> R {
         let layout_start = self.text_system.layout_index();
+        let a11y_start = self.a11y.begin_record(self.focus);
         self.rendered_frame.records.begin_paint(id);
         let result = f(self);
         self.rendered_frame.records.end_record();
         self.rendered_frame
             .records
             .push_line_layouts(id, layout_start..self.text_system.layout_index());
+        if let Some(start) = a11y_start {
+            let painted = self.a11y.finish_paint(start);
+            self.rendered_frame.records.set_painted_a11y(id, painted);
+        }
         if self.rendered_frame.records.is_at_root() {
             self.rendered_frame
                 .records
                 .flatten_record(id, &mut self.rendered_frame.scene);
         }
         result
+    }
+
+    /// Adds the accessibility nodes of a recorded view, and of what it deferred, to the frame.
+    /// Returns `false` if the view must be prepainted again to get the right nodes.
+    pub(super) fn reuse_a11y_nodes(&mut self, id: FrameRecordId) -> bool {
+        if !self.a11y.is_active() {
+            return true;
+        }
+        let frame = &self.rendered_frame;
+        let mut reused = SmallVec::<[FrameRecordId; 4]>::from_elem(id, 1);
+        let mut deferred_draws = Vec::new();
+        let mut index = 0;
+        while let Some(&record) = reused.get(index) {
+            frame.records.deferred_draws_in(record, &mut deferred_draws);
+            reused.extend(
+                deferred_draws
+                    .drain(..)
+                    .filter_map(|draw_id| frame.deferred_draws[draw_id].record),
+            );
+            index += 1;
+        }
+        self.a11y.reuse_records(&frame.records, &reused, self.focus)
     }
 
     pub(super) fn reuse_prepaint_record(&mut self, id: FrameRecordId) {
@@ -5777,6 +5820,11 @@ impl Window {
             {
                 self.rendered_frame.focus = Some(focus_id);
             }
+        }
+        if self.a11y.is_active()
+            && let Some(prepainted) = self.rendered_frame.records.prepainted_a11y(id)
+        {
+            self.a11y.attach_reused(prepainted, self.focus);
         }
         let first_reused_draw = self.rendered_frame.active_deferred_draws.len();
         self.rendered_frame
@@ -9808,24 +9856,32 @@ impl Window {
         action: accesskit::Action,
         listener: impl FnMut(Option<&accesskit::ActionData>, &mut Window, &mut App) + 'static,
     ) {
-        // Only an active frame clears the listeners.
-        if self.a11y.is_active() {
-            self.a11y
-                .add_action_listener(node_id, action, Box::new(listener));
+        // Without assistive technology, nothing requests actions.
+        if !self.a11y.is_active() {
+            return;
+        }
+        let listener = Rc::new(RefCell::new(listener));
+        if self.a11y.is_building_tree() {
+            self.a11y.add_action_listener(node_id, action, listener);
+        } else {
+            // The listener lives until the next frame.
+            self.rendered_frame
+                .records
+                .add_root_a11y_listener(a11y::A11yListener {
+                    node_id,
+                    action,
+                    listener,
+                });
         }
     }
 
     #[cfg(not(target_family = "wasm"))]
     pub(crate) fn handle_a11y_action(&mut self, request: accesskit::ActionRequest, cx: &mut App) {
         let has_listener = self
-            .a11y
-            .action_listeners
-            .get(&request.target_node)
-            .is_some_and(|listeners| {
-                listeners
-                    .iter()
-                    .any(|(action, _)| *action == request.action)
-            });
+            .rendered_frame
+            .records
+            .a11y_listeners(request.target_node)
+            .any(|listener| listener.action == request.action);
         // For a control that says whether it is expanded, UI Automation offers these instead
         // of a click.
         let requested_action = match request.action {
@@ -9835,48 +9891,42 @@ impl Window {
             action => action,
         };
 
-        // Take listeners out temporarily so the closures can borrow Window
-        // mutably, then restore them afterward.
-        if let Some(mut listeners) = self.a11y.action_listeners.remove(&request.target_node) {
-            let extra_data = request.data.as_ref();
-            let mut matched = false;
-            for (action, listener) in &mut listeners {
-                if *action == requested_action {
-                    listener(extra_data, self, cx);
-                    matched = true;
-                }
+        let listeners: SmallVec<[a11y::A11yActionListener; 1]> = self
+            .rendered_frame
+            .records
+            .a11y_listeners(request.target_node)
+            .filter(|listener| listener.action == requested_action)
+            .map(|listener| listener.listener.clone())
+            .collect();
+        let mut matched = false;
+        for listener in listeners {
+            if let Ok(mut listener) = listener.try_borrow_mut() {
+                listener(request.data.as_ref(), self, cx);
+                matched = true;
             }
-            self.a11y
-                .action_listeners
-                .insert(request.target_node, listeners);
-            if matched {
-                return;
-            }
+        }
+        if matched {
+            return;
         }
 
         // Fall back to built-in action handling.
+        let records = &self.rendered_frame.records;
+        let node = records.a11y_node(request.target_node);
         match requested_action {
             accesskit::Action::Click => {
-                let visible_bounds = self
-                    .a11y
-                    .node_bounds
-                    .get(&request.target_node)
-                    .zip(self.a11y.node_content_masks.get(&request.target_node))
-                    .map(|(bounds, content_mask)| bounds.intersect(&content_mask.bounds))
-                    .filter(|bounds| !bounds.is_empty());
-                if let Some(bounds) = visible_bounds {
+                if let Some(node) = node
+                    && let Some(bounds) = node.visible_bounds()
+                {
                     let center = bounds.center();
                     // Something in front of the node, such as the backdrop of a dialog, or
                     // behind it when it is invisible would receive the click in its place.
-                    match self.a11y.node_hitboxes.get(&request.target_node) {
-                        Some(a11y::NodeHitbox::Painted(hitbox_id)) => {
-                            let hit_test = self.rendered_frame.hit_test(center);
-                            if !hit_test.ids[..hit_test.hover_hitbox_count].contains(hitbox_id) {
-                                return;
-                            }
+                    if let Some(hitbox_id) = &node.hitbox {
+                        let hit_test = self.rendered_frame.hit_test(center);
+                        if !records.is_a11y_node_painted(node.id)
+                            || !hit_test.ids[..hit_test.hover_hitbox_count].contains(hitbox_id)
+                        {
+                            return;
                         }
-                        Some(a11y::NodeHitbox::Prepainted(_)) => return,
-                        None => {}
                     }
                     let mouse_down = PlatformInput::MouseDown(crate::MouseDownEvent {
                         button: MouseButton::Left,
@@ -9908,10 +9958,11 @@ impl Window {
             }
             accesskit::Action::Focus => {
                 // Keys must stay in a prompt, so a screen reader can't focus what it covers.
-                if self.prompt.is_some() && self.is_a11y_node_covered(request.target_node) {
+                if self.prompt.is_some() && node.is_some_and(|node| self.is_a11y_node_covered(node))
+                {
                     return;
                 }
-                if let Some(focus_id) = self.a11y.focus_ids.get(&request.target_node).copied()
+                if let Some(focus_id) = node.and_then(|node| node.focus_id)
                     && let Some(handle) = cx.focus_handle_for_id(focus_id)
                 {
                     self.focus(&handle, cx);
@@ -9930,23 +9981,20 @@ impl Window {
         }
     }
 
+    #[cfg(test)]
+    pub(crate) fn a11y_node_bounds(&self, node_id: accesskit::NodeId) -> Option<Bounds<Pixels>> {
+        let node = self.rendered_frame.records.a11y_node(node_id)?;
+        Some(node.placement?.bounds)
+    }
+
     /// Whether something else is in front of the middle of the visible part of the node.
     #[cfg(not(target_family = "wasm"))]
-    fn is_a11y_node_covered(&self, node_id: accesskit::NodeId) -> bool {
-        let Some(a11y::NodeHitbox::Prepainted(hitbox_id) | a11y::NodeHitbox::Painted(hitbox_id)) =
-            self.a11y.node_hitboxes.get(&node_id)
-        else {
-            return false;
-        };
-        self.a11y
-            .node_bounds
-            .get(&node_id)
-            .zip(self.a11y.node_content_masks.get(&node_id))
-            .map(|(bounds, content_mask)| bounds.intersect(&content_mask.bounds))
-            .filter(|bounds| !bounds.is_empty())
-            .is_some_and(|bounds| {
+    fn is_a11y_node_covered(&self, node: &a11y::A11yNode) -> bool {
+        node.hitbox
+            .zip(node.visible_bounds())
+            .is_some_and(|(hitbox_id, bounds)| {
                 let hit_test = self.rendered_frame.hit_test(bounds.center());
-                !hit_test.ids[..hit_test.hover_hitbox_count].contains(hitbox_id)
+                !hit_test.ids[..hit_test.hover_hitbox_count].contains(&hitbox_id)
             })
     }
 
@@ -13874,13 +13922,19 @@ mod tests {
         cx.update(|window, cx| {
             window.draw(cx).clear(cx);
             let focused = window.last_a11y_tree_update().unwrap().focus;
-            assert_eq!(window.a11y.node_bounds[&focused].size.width, px(80.));
+            assert_eq!(
+                window.a11y_node_bounds(focused).unwrap().size.width,
+                px(80.)
+            );
             assert_eq!(window.modifiers(), crate::Modifiers::shift());
             click_accessible_button(window, cx);
             assert_eq!(clicked.get(), Some(crate::Modifiers::none()));
             window.draw(cx).clear(cx);
             assert_eq!(window.last_a11y_tree_update().unwrap().focus, focused);
-            assert_eq!(window.a11y.node_bounds[&focused].size.width, px(80.));
+            assert_eq!(
+                window.a11y_node_bounds(focused).unwrap().size.width,
+                px(80.)
+            );
             assert_eq!(window.modifiers(), crate::Modifiers::shift());
         });
     }

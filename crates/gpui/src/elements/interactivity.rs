@@ -1792,7 +1792,7 @@ pub trait StatefulInteractiveElement: InteractiveElement {
     ) -> Self {
         self.interactivity()
             .a11y_action_listeners
-            .push((action, Box::new(listener)));
+            .push((action, Rc::new(RefCell::new(listener))));
         self
     }
 
@@ -2870,7 +2870,9 @@ impl Interactivity {
                                             for (action, listener) in
                                                 this.a11y_action_listeners.drain(..)
                                             {
-                                                window.on_a11y_action(node_id, action, listener);
+                                                window
+                                                    .a11y
+                                                    .add_action_listener(node_id, action, listener);
                                             }
                                         }
                                     }
