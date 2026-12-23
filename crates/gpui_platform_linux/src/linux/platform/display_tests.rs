@@ -260,6 +260,8 @@ async fn exercise_display(cx: &mut AsyncApp) {
         check_pointer(handle, &mut received, cx).await;
         #[cfg(feature = "x11")]
         check_pointer_grab(handle, &mut received, cx).await;
+        #[cfg(feature = "x11")]
+        check_frames_while_pointer_moves(cx).await;
         check_minimize_without_unmapping(cx).await;
         #[cfg(feature = "x11")]
         check_arrow_cursor(cx).await;
@@ -1178,6 +1180,79 @@ async fn check_pointer_grab(
     assert_eq!(hovered(cx), [true, false]);
 
     other
+        .update(cx, |_, window, _| window.remove_window())
+        .unwrap();
+}
+
+#[cfg(feature = "x11")]
+struct OnMove<F>(Rc<RefCell<F>>);
+
+#[cfg(feature = "x11")]
+impl<F: FnMut(&mut Window) + 'static> Render for OnMove<F> {
+    fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+        let on_move = self.0.clone();
+        div()
+            .size_full()
+            .on_mouse_move(move |_, window, _| on_move.borrow_mut()(window))
+    }
+}
+
+// The pointer moves twice while the app handles one of its moves, as with a fast mouse.
+#[cfg(feature = "x11")]
+async fn check_frames_while_pointer_moves(cx: &mut AsyncApp) {
+    use x11rb::{protocol::xproto::ConnectionExt as _, wrapper::ConnectionExt as _};
+
+    const FRAMES: usize = 12;
+    // Far more than the app has time for during these frames. If it handled all moves, twice as
+    // many would wait after each turn of the event loop.
+    const MOVES: usize = 20_000;
+
+    fn count_frames(frames: Rc<Cell<usize>>, window: &mut Window) {
+        window.on_next_frame(move |window, _| {
+            frames.set(frames.get() + 1);
+            count_frames(frames, window);
+        });
+    }
+
+    let (connection, _) = x11rb::connect(None).unwrap();
+    let id = Rc::new(Cell::new(x11rb::NONE));
+    let move_pointer = Rc::new({
+        let id = id.clone();
+        move || {
+            for x in [20, 21] {
+                connection
+                    .warp_pointer(x11rb::NONE, id.get(), 0, 0, 0, 0, x, 20)
+                    .unwrap();
+            }
+            connection.sync().unwrap();
+        }
+    });
+    let (send, result) = oneshot::channel();
+    let on_move = {
+        let move_pointer = move_pointer.clone();
+        let frames = Rc::new(Cell::new(0));
+        let (mut send, mut moves) = (Some(send), 0);
+        move |window: &mut Window| {
+            if moves == 0 {
+                count_frames(frames.clone(), window);
+            }
+            moves += 1;
+            if frames.get() < FRAMES && moves < MOVES {
+                move_pointer();
+            } else if let Some(send) = send.take() {
+                let _ = send.send((frames.get(), moves));
+            }
+        }
+    };
+    let handle = open_window(cx, point(px(440.), px(40.)), |_| {
+        OnMove(Rc::new(RefCell::new(on_move)))
+    })
+    .await;
+    id.set(x11_window(handle, cx).parse().unwrap());
+    move_pointer();
+    let (frames, moves) = result.await.unwrap();
+    assert_eq!(frames, FRAMES, "frames drawn during {moves} pointer moves");
+    handle
         .update(cx, |_, window, _| window.remove_window())
         .unwrap();
 }
