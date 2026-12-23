@@ -1758,6 +1758,138 @@ mod tests {
         assert_frames_match_uncached_with(cx, frames, |_| {}, |_| ());
     }
 
+    #[crate::test]
+    fn list_rows_without_ids_are_measured_once_while_they_scroll(cx: &mut TestAppContext) {
+        use crate::{RenderOnce, ViewElement, container_query};
+
+        struct Component(AnyElement);
+
+        impl RenderOnce for Component {
+            fn render(self, _: &mut Window, _: &mut App) -> impl IntoElement {
+                self.0
+            }
+        }
+
+        assert_rows_are_measured_once(cx, |leaf| leaf.into_any_element());
+        assert_rows_are_measured_once(cx, |leaf| {
+            ViewElement::new(Component(leaf.into_any_element())).into_any_element()
+        });
+        // These contents are laid out while their row is prepainted.
+        assert_rows_are_measured_once(cx, |leaf| {
+            let contents = container_query(move |_, _, _| leaf).h(px(20.));
+            ViewElement::new(Component(contents.into_any_element())).into_any_element()
+        });
+    }
+
+    fn assert_rows_are_measured_once(
+        cx: &mut TestAppContext,
+        contents: fn(MeasuredLeaf) -> AnyElement,
+    ) {
+        use crate::{
+            ListAlignment, ListOffset, ListState, UniformListScrollHandle, list, uniform_list,
+        };
+        use std::ops::Range;
+        let counter = Rc::new(Cell::new(0));
+        let row = {
+            let counter = counter.clone();
+            move |index: usize| {
+                let size = size(px(10. + index as f32), px(20.));
+                div()
+                    .debug_selector(move || format!("row-{index}"))
+                    .child(contents(MeasuredLeaf::with_counter(size, counter.clone())))
+            }
+        };
+        let handle = UniformListScrollHandle::new();
+        let state = ListState::new(100, ListAlignment::Top, px(0.));
+        let uniform = |scrolled: f32| {
+            let (row, handle) = (row.clone(), handle.clone());
+            frame(move |_| {
+                handle
+                    .0
+                    .borrow()
+                    .base_handle
+                    .set_offset(point(px(0.), px(-scrolled)));
+                let row = row.clone();
+                let rows = move |range: Range<usize>, _: &mut _, _: &mut _| {
+                    range.map(&row).collect::<Vec<_>>()
+                };
+                div()
+                    .h(px(100.))
+                    .child(
+                        uniform_list("rows", 100, rows)
+                            .size_full()
+                            .track_scroll(&handle),
+                    )
+                    .into_any_element()
+            })
+        };
+        let variable = |scrolled: f32| {
+            let (row, state) = (row.clone(), state.clone());
+            frame(move |_| {
+                state.scroll_to(ListOffset {
+                    item_ix: (scrolled / 20.) as usize,
+                    offset_in_item: px(scrolled % 20.),
+                });
+                let row = row.clone();
+                div()
+                    .h(px(100.))
+                    .child(list(state.clone(), move |ix, _, _| row(ix).into_any()).size_full())
+                    .into_any_element()
+            })
+        };
+        // Each frame shows five rows, or six when the first one is cut off.
+        let offsets = [200., 200., 210., 220., 260., 250., 240., 600.];
+        let entering = [0, 0, 1, 0, 2, 1, 0, 5];
+        for frames in [offsets.map(uniform), offsets.map(variable)] {
+            let measurements = assert_frames_match_uncached_with(
+                cx,
+                frames.into(),
+                |_| counter.set(0),
+                |_| counter.get(),
+            );
+            let measured = measurements.iter().map(|[count, _]| *count);
+            let measured = measured.collect::<Vec<_>>();
+            assert_eq!(
+                measured, entering,
+                "measurements per frame: {measurements:?}"
+            );
+        }
+    }
+
+    #[crate::test]
+    fn list_rows_with_ids_are_measured_once_when_rows_are_added_above(cx: &mut TestAppContext) {
+        use crate::{ListAlignment, ListState, list};
+        let counter = Rc::new(Cell::new(0));
+        let rows = |first: usize| {
+            let counter = counter.clone();
+            frame(move |_| {
+                let counter = counter.clone();
+                let state = ListState::new(100, ListAlignment::Top, px(0.));
+                let row = move |index, _: &mut _, _: &mut _| {
+                    let key: usize = first + index;
+                    let size = size(px(10. + key as f32), px(20.));
+                    div()
+                        .id(key)
+                        .debug_selector(move || format!("row-{key}"))
+                        .child(MeasuredLeaf::with_counter(size, counter.clone()))
+                        .into_any_element()
+                };
+                div()
+                    .h(px(100.))
+                    .child(list(state, row).size_full())
+                    .into_any_element()
+            })
+        };
+        let measurements = assert_frames_match_uncached_with(
+            cx,
+            vec![rows(50), rows(50), rows(49), rows(47)],
+            |_| counter.set(0),
+            |_| counter.get(),
+        );
+        let measured = measurements.iter().map(|[count, _]| *count);
+        assert_eq!(measured.collect::<Vec<_>>(), [0, 0, 1, 2]);
+    }
+
     /// Observes each frame after drawing it with retained and rebuilt layout nodes.
     fn assert_frames_match_uncached_with<T>(
         cx: &mut TestAppContext,

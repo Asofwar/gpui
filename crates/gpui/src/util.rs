@@ -146,7 +146,19 @@ pub(crate) fn round_half_toward_zero_f64(value: f64) -> f64 {
 
 #[inline]
 pub(crate) fn round_to_device_pixel(logical: f32, scale_factor: f32) -> f32 {
-    round_half_toward_zero(logical * scale_factor)
+    let value = logical * scale_factor;
+    // On x86-64 without SSE4.1, ceil can become a library call. Device pixel
+    // coordinates usually fit in the exact integer range; preserve the host
+    // rounding implementation for exceptional and large values.
+    if cfg!(all(target_arch = "x86_64", not(target_feature = "sse4.1")))
+        && value.abs() < (1u32 << 23) as f32
+    {
+        let shifted = value.abs() - 0.5;
+        let integral = shifted as i32 as f32;
+        (integral + f32::from(integral < shifted)).copysign(value)
+    } else {
+        round_half_toward_zero(value)
+    }
 }
 
 #[inline]
@@ -191,6 +203,34 @@ mod tests {
     use crate::{Task, TestAppContext};
 
     use super::*;
+
+    #[test]
+    fn device_pixel_rounding_matches_reference() {
+        for n in -4096..=4096 {
+            for scale in [0.75, 1.0, 1.25, 1.5, 2.0] {
+                let logical = n as f32 / 16.0;
+                assert_eq!(
+                    round_to_device_pixel(logical, scale).to_bits(),
+                    round_half_toward_zero(logical * scale).to_bits(),
+                );
+            }
+        }
+        for logical in [
+            -0.0,
+            0.0,
+            8_388_608.0,
+            -8_388_608.0,
+            f32::INFINITY,
+            f32::NEG_INFINITY,
+            f32::NAN,
+        ] {
+            let actual = round_to_device_pixel(logical, 1.0);
+            let expected = round_half_toward_zero(logical);
+            assert!(
+                actual.to_bits() == expected.to_bits() || (actual.is_nan() && expected.is_nan())
+            );
+        }
+    }
 
     #[test]
     fn test_round_half_toward_zero() {

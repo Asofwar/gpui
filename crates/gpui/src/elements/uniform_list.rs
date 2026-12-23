@@ -589,8 +589,15 @@ impl Element for UniformList {
                                 AvailableSpace::Definite(content_size.width),
                                 AvailableSpace::Definite(longest_item_size.height),
                             );
-                            item.layout_as_root(available_space, window, cx);
-                            item.prepaint_at(item_origin, window, cx);
+                            let item_index = if y_flipped {
+                                self.item_count - 1 - ix
+                            } else {
+                                ix
+                            };
+                            window.with_layout_row(item_index, |window| {
+                                item.layout_as_root(available_space, window, cx);
+                                item.prepaint_at(item_origin, window, cx);
+                            });
                             frame_state.items.push(item);
                         }
 

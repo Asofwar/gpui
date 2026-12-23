@@ -1280,7 +1280,7 @@ impl TextLayout {
             .unwrap();
         element_state.placement = Some(TextPlacement {
             bounds,
-            align: window.text_style().text_align,
+            align: window.text_align(),
         });
     }
 
@@ -1999,12 +1999,14 @@ mod tests {
             let text = StyledText::new("AB");
             let layout = text.layout().clone();
             window.draw(origin, size(px(160.), px(100.)), |_, _| {
-                div()
-                    .flex()
-                    .flex_col()
-                    .w_full()
-                    .text_align(align)
-                    .child(text)
+                div().w_full().text_left().child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .w_full()
+                        .text_align(align)
+                        .child(div().text_size(px(16.)).child(text)),
+                )
             });
 
             let bounds = layout.bounds();

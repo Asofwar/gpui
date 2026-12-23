@@ -132,6 +132,21 @@ impl TestWindow {
         Self(state, None)
     }
 
+    /// Reports a move to `bounds`, with the pointer now at `mouse_position` in the window.
+    #[cfg(test)]
+    pub(crate) fn simulate_move(&self, bounds: Bounds<Pixels>, mouse_position: Point<Pixels>) {
+        let callback = {
+            let mut state = self.0.lock();
+            state.bounds = bounds;
+            state.mouse_position = mouse_position;
+            state.moved_callback.take()
+        };
+        if let Some(mut callback) = callback {
+            callback();
+            self.0.lock().moved_callback = Some(callback);
+        }
+    }
+
     #[cfg(feature = "bench-support")]
     pub(crate) fn take_gpu_stats(&self) -> anyhow::Result<crate::GpuStats> {
         match self.0.lock().renderer.as_mut() {

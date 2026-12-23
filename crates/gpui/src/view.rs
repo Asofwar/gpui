@@ -530,9 +530,11 @@ fn request_layout_component(
     render: &mut dyn FnMut(&mut Window, &mut App) -> AnyElement,
 ) -> (LayoutId, Option<AnyElement>) {
     window.with_id(ElementId::from(name), |window| {
-        let mut element = render(window, cx);
-        let layout_id = element.request_layout(window, cx);
-        (layout_id, Some(element))
+        window.with_component_scope(name, |window| {
+            let mut element = render(window, cx);
+            let layout_id = element.request_layout(window, cx);
+            (layout_id, Some(element))
+        })
     })
 }
 
@@ -544,7 +546,9 @@ fn prepaint_component(
     cx: &mut App,
 ) -> PrepaintedView {
     window.with_id(ElementId::from(name), |window| {
-        element.as_mut().unwrap().prepaint(window, cx);
+        window.with_component_scope(name, |window| {
+            element.as_mut().unwrap().prepaint(window, cx);
+        });
     });
     PrepaintedView::uncached(element.take().unwrap())
 }
