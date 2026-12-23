@@ -628,9 +628,13 @@ fn portal_parent<W>(
 
 /// Adds `next` to `waiting` if one event can stand for both.
 fn merge_pointer_input(waiting: &mut PlatformInput, next: &PlatformInput) -> bool {
-    // Scrolling back can start at the end of the content, so it stays an event of its own.
+    // Scrolling back can start at the end of the content, and an app can pick the axis for each
+    // event, so only scrolling along the same axes adds up to the same distance.
     fn same_direction(waiting: Point<f32>, next: Point<f32>) -> bool {
-        waiting.x * next.x >= 0.0 && waiting.y * next.y >= 0.0
+        let sign = |distance: f32| distance.partial_cmp(&0.0);
+        sign(waiting.x) == sign(next.x)
+            && sign(waiting.y) == sign(next.y)
+            && (waiting.x.abs() > waiting.y.abs()) == (next.x.abs() > next.y.abs())
     }
 
     match (waiting, next) {
@@ -2524,6 +2528,8 @@ impl Dispatch<wl_seat::WlSeat, ()> for WaylandClientStatePtr {
             capabilities: WEnum::Value(capabilities),
         } = event
         {
+            // The app can set the cursor for a move, which needs the pointer.
+            this.handle_waiting_input();
             let client = this.get_client();
             let mut state = client.borrow_mut();
             if !capabilities.contains(wl_seat::Capability::Keyboard) {
@@ -6119,10 +6125,14 @@ mod tests {
         window.on_input(Box::new({
             let work = work.clone();
             let log = log.clone();
+            let state = Rc::downgrade(&client.wayland.0);
             move |input| {
                 log.borrow_mut().push(match input {
                     PlatformInput::MouseMove(event) => {
                         std::thread::sleep(work.get());
+                        // An app sets the cursor for a move, which needs the pointer.
+                        let state = state.upgrade().expect("a client");
+                        assert!(state.borrow().wl_pointer.is_some());
                         ("move", event.position.x.into())
                     }
                     PlatformInput::Scroll(event) => {
@@ -6249,6 +6259,13 @@ mod tests {
             client.emit_together(&moves(3).collect::<Vec<_>>());
             log.take() == [("move", 1.), ("move", 2.), ("move", 3.)]
         }));
+
+        // The mouse is unplugged before the app got the last moves.
+        work.set(Duration::from_millis(1));
+        let seat = seat.id().protocol_id();
+        let unplugged = (seat, wl_seat::EVT_CAPABILITIES_OPCODE, vec![0]);
+        client.emit_together(&moves(EVENTS).chain([unplugged]).collect::<Vec<_>>());
+        assert!(log.take().ends_with(&[("move", LAST), ("leave", LAST)]));
     }
 
     #[test]
@@ -6273,8 +6290,8 @@ mod tests {
         };
 
         assert_eq!(
-            merge(pixels(0., -2.), pixels(1., -3.)),
-            Some((true, point(px(1.), px(-5.))))
+            merge(pixels(1., -2.), pixels(1., -3.)),
+            Some((true, point(px(2.), px(-5.))))
         );
         assert_eq!(
             merge(lines(3., 0.), lines(3., 0.)),
@@ -6282,10 +6299,12 @@ mod tests {
         );
         assert_eq!(merge(pixels(0., -2.), pixels(0., 3.)), None);
         assert_eq!(merge(lines(3., 1.), lines(-3., 1.)), None);
+        assert_eq!(merge(pixels(0., -2.), pixels(1., -3.)), None);
+        assert_eq!(merge(pixels(1., -2.), pixels(3., -2.)), None);
         assert_eq!(merge(pixels(0., 1.), lines(0., 1.)), None);
 
         let mut moved = scroll(pixels(0., 1.), TouchPhase::Moved);
-        let ended = scroll(pixels(0., 0.), TouchPhase::Ended);
+        let ended = scroll(pixels(0., 1.), TouchPhase::Ended);
         assert!(!merge_pointer_input(&mut moved, &ended));
         let pointer_move = PlatformInput::MouseMove(MouseMoveEvent::default());
         assert!(!merge_pointer_input(&mut moved, &pointer_move));
