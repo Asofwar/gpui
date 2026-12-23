@@ -234,6 +234,9 @@ pub(crate) struct X11ClientState {
     /// Long-lived sources this client registered on the loop, removed when its
     /// [`X11Connection`] drops.
     registrations: Vec<RegistrationToken>,
+    waiting_events: std::collections::VecDeque<Event>,
+    waiting_events_ping: calloop::ping::Ping,
+    frame_time: Duration,
     /// The environment this connection was made in, without its activation token.
     graphical_environment: GraphicalEnvironment,
 
@@ -599,11 +602,16 @@ impl X11Connection {
             None
         };
 
+        let (waiting_events_ping, waiting_events_source) =
+            calloop::ping::make_ping().context("failed to create X11 event ping")?;
         let background_executor = common.borrow().foreground_executor.background_executor();
         let connection = X11Connection(X11Client(Rc::new_cyclic(|this| {
             RefCell::new(X11ClientState {
                 this: X11ClientStatePtr(this.clone()),
                 registrations: Vec::new(),
+                waiting_events: std::collections::VecDeque::new(),
+                waiting_events_ping,
+                frame_time: Duration::ZERO,
                 graphical_environment: GraphicalEnvironment {
                     activation_token: None,
                     ..environment.clone()
@@ -660,7 +668,7 @@ impl X11Connection {
             })
         })));
         // From here on, `Drop` removes whatever was registered if a later step fails.
-        connection.register_sources(&handle, background_executor)?;
+        connection.register_sources(&handle, waiting_events_source, background_executor)?;
         let xcb_connection = connection.0.0.borrow().xcb_connection.clone();
         xcb_flush(&xcb_connection);
         Ok(connection)
@@ -674,6 +682,7 @@ impl X11Client {
     fn register_sources(
         &self,
         handle: &LoopHandle<'static, ()>,
+        waiting_events_source: calloop::ping::PingSource,
         background_executor: gpui::BackgroundExecutor,
     ) -> anyhow::Result<()> {
         let this = self.0.borrow().this.clone();
@@ -700,6 +709,19 @@ impl X11Client {
                 },
             )
             .map_err(|err| anyhow!("Failed to initialize X11 event source: {err:?}"))?;
+        self.0.borrow_mut().registrations.push(token);
+
+        let token = handle
+            .insert_source(waiting_events_source, {
+                let this = this.clone();
+                let xcb_connection = xcb_connection.clone();
+                move |(), _, _| {
+                    if let Some(client) = this.get_client() {
+                        client.process_x11_events(&xcb_connection).log_err();
+                    }
+                }
+            })
+            .map_err(|err| anyhow!("Failed to initialize waiting X11 event source: {err:?}"))?;
         self.0.borrow_mut().registrations.push(token);
 
         let token = handle
@@ -763,11 +785,12 @@ impl X11Client {
             .map_err(|err| anyhow!("Failed to initialize XDP event source: {err:?}"))?;
         self.0.borrow_mut().registrations.push(token);
 
-        // Runnables' requests can read events into xcb's queue, where they don't wake the loop.
+        // Defer XCB events to a separate event-loop turn. A runnable can read events into
+        // the XCB queue, where they otherwise would not wake the loop.
         let common = self.0.borrow().common.clone();
         common.borrow_mut().after_runnable = Some(Rc::new(move || {
             if let Some(client) = this.get_client() {
-                client.process_x11_events(&xcb_connection).log_err();
+                client.0.borrow().waiting_events_ping.ping();
             }
         }));
         Ok(())
@@ -868,11 +891,37 @@ impl X11Client {
                 events.push(keymap_change_event);
             }
 
-            if events.is_empty() && windows_to_refresh.is_empty() {
+            let mut state = self.0.borrow_mut();
+            let mut pending = std::mem::take(&mut state.waiting_events);
+            pending.extend(events);
+            if pending.is_empty() && windows_to_refresh.is_empty() {
                 break;
             }
+            let event_time = Duration::from_millis(2).max(std::mem::take(&mut state.frame_time));
+            drop(state);
 
-            for event in events.into_iter() {
+            let started = Instant::now();
+            let mut moving_since = None;
+            while let Some(event) = pending.pop_front() {
+                if let Event::XinputMotion(motion) = &event {
+                    let moving_since = moving_since.get_or_insert_with(Instant::now);
+                    if moving_since.elapsed() >= Duration::from_millis(2)
+                        && let Some(Event::XinputMotion(next)) = pending.front()
+                        && is_superseded(motion, next, &self.0.borrow().pointer_device_states)
+                    {
+                        continue;
+                    }
+                } else {
+                    moving_since = None;
+                }
+                if started.elapsed() >= event_time {
+                    pending.push_front(event);
+                    // Events received reentrantly must follow those already queued.
+                    let mut state = self.0.borrow_mut();
+                    pending.append(&mut state.waiting_events);
+                    state.waiting_events = pending;
+                    break;
+                }
                 let mut state = self.0.borrow_mut();
                 if !state.has_xim() {
                     drop(state);
@@ -932,6 +981,10 @@ impl X11Client {
                     });
                 }
             }
+            // Some handlers issue synchronous requests, which can pull events into the XCB queue.
+            // Check them on another turn instead of starving frames and timers.
+            self.0.borrow().waiting_events_ping.ping();
+            break;
         }
         Ok(())
     }
@@ -2587,9 +2640,9 @@ impl X11ClientState {
                     let Some(client) = this.get_client() else {
                         return calloop::timer::TimeoutAction::Drop;
                     };
-                    let xcb_connection = {
+                    let started = Instant::now();
+                    {
                         let mut state = client.0.borrow_mut();
-                        let xcb_connection = state.xcb_connection.clone();
                         if let Some(window) = state.windows.get_mut(&x_window) {
                             let window = window.window.clone();
                             drop(state);
@@ -2600,9 +2653,9 @@ impl X11ClientState {
                                 signal_source: FrameRequestSource::LocalSchedule,
                             });
                         }
-                        xcb_connection
-                    };
-                    client.process_x11_events(&xcb_connection).log_err();
+                    }
+                    client.0.borrow_mut().frame_time += started.elapsed();
+                    client.0.borrow().waiting_events_ping.ping();
 
                     // Take into account that some frames have been skipped
                     let now = Instant::now();
@@ -3051,6 +3104,86 @@ fn current_pointer_device_states(
         log::error!("Found no xinput mouse pointers.");
     }
     Some(pointer_device_states)
+}
+
+/// Whether `next` makes `motion` obsolete, because it moves the same pointer on in the same window.
+/// Motion that scrolls always counts.
+fn is_superseded(
+    motion: &xinput::MotionEvent,
+    next: &xinput::MotionEvent,
+    pointer_device_states: &BTreeMap<xinput::DeviceId, PointerDeviceState>,
+) -> bool {
+    let scrolls = pointer_device_states
+        .get(&motion.sourceid)
+        .is_some_and(|pointer| {
+            [&pointer.horizontal, &pointer.vertical]
+                .into_iter()
+                .filter_map(|axis| axis.valuator_number)
+                .any(|axis| get_valuator_axis_index(&motion.valuator_mask, axis).is_some())
+        });
+    motion.event == next.event
+        && motion.deviceid == next.deviceid
+        && motion.sourceid == next.sourceid
+        && !scrolls
+        && has_position(next)
+}
+
+/// Whether the event has a value for the x or y axis, which are the first two valuators.
+fn has_position(event: &xinput::MotionEvent) -> bool {
+    event
+        .valuator_mask
+        .first()
+        .is_some_and(|mask| mask & 3 != 0)
+}
+
+#[cfg(test)]
+mod event_budget_tests {
+    use super::*;
+
+    #[test]
+    fn only_a_move_without_scrolling_is_superseded_by_the_next_one() {
+        const MOUSE: xinput::DeviceId = 6;
+        const PEN: xinput::DeviceId = 7;
+        let scroll_axis = |number| ScrollAxisState {
+            valuator_number: Some(number),
+            ..Default::default()
+        };
+        let pointers = BTreeMap::from([(
+            MOUSE,
+            PointerDeviceState {
+                horizontal: scroll_axis(2),
+                vertical: scroll_axis(3),
+            },
+        )]);
+        let motion = |event, deviceid, sourceid, axes| xinput::MotionEvent {
+            event,
+            deviceid,
+            sourceid,
+            valuator_mask: vec![axes, 0],
+            ..Default::default()
+        };
+        let mouse = |axes| motion(1, 2, MOUSE, axes);
+        let is_superseded = |motion, next| is_superseded(&motion, &next, &pointers);
+
+        assert!(is_superseded(mouse(0b11), mouse(0b11)));
+        // A mouse can report only the axis it moved along.
+        assert!(is_superseded(mouse(0b01), mouse(0b10)));
+        // The third axis of a pen is its pressure.
+        assert!(is_superseded(
+            motion(1, 2, PEN, 0b111),
+            motion(1, 2, PEN, 0b111)
+        ));
+        for scrolling in [0b0111, 0b1011, 0b1000] {
+            assert!(!is_superseded(mouse(scrolling), mouse(0b11)));
+        }
+        assert!(is_superseded(mouse(0b11), mouse(0b1011)));
+        assert!(!is_superseded(mouse(0b11), mouse(0b1000)));
+
+        let in_other_window = motion(3, 2, MOUSE, 0b11);
+        assert!(!is_superseded(mouse(0b11), in_other_window));
+        let of_other_pointer = motion(1, 4, MOUSE, 0b11);
+        assert!(!is_superseded(mouse(0b11), of_other_pointer));
+    }
 }
 
 /// Returns true if the device is a pointer device. Does not include pointer device groups.

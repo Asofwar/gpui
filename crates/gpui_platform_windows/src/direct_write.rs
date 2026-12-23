@@ -145,8 +145,65 @@ struct DirectWriteState {
     layout_line_scratch: Vec<u16>,
     glyph_utf16_starts_scratch: Vec<usize>,
     run_order_scratch: Vec<(f32, usize)>,
+    shaped_runs: ShapedRunCache,
     index_converter: StringIndexConverter,
     missing_glyph_sink: Option<Arc<dyn MissingGlyphSink>>,
+}
+
+/// Shaped ASCII font runs, shared by the lines they appear in. Highlighted code repeats most of
+/// its runs, and an edited line keeps all but one.
+#[derive(Default)]
+struct ShapedRunCache {
+    /// Runs by style, then by text. `None` marks a run that depends on its line.
+    runs: FxHashMap<ShapedRunStyle, FxHashMap<Box<str>, Option<ShapedFontRun>>>,
+    text_len: usize,
+}
+
+/// How much text [`ShapedRunCache`] holds before it is cleared.
+const MAX_SHAPED_RUN_TEXT: usize = 32 * 1024;
+
+/// Longer lines are always shaped whole, so that a single line can't fill the cache.
+const MAX_LINE_FROM_SHAPED_RUNS: usize = MAX_SHAPED_RUN_TEXT / 8;
+
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+struct ShapedRunStyle {
+    font_id: FontId,
+    font_size_bits: u32,
+    /// Whether the line has letters. DirectWrite gives digits, punctuation and spaces the script
+    /// of the letters around them, and a font can have other features for that script.
+    has_letters: bool,
+}
+
+/// A font run of an ASCII line.
+struct AsciiRun<'a> {
+    text: &'a str,
+    style: ShapedRunStyle,
+}
+
+/// The glyphs of a font run, with positions and indices relative to its start.
+struct ShapedFontRun {
+    /// The font DirectWrite drew the run with. It is another copy of the requested one if the
+    /// same font was added twice.
+    font_id: FontId,
+    glyphs: Box<[ShapedGlyph]>,
+    width: Pixels,
+}
+
+impl ShapedRunCache {
+    fn get(&self, run: &AsciiRun) -> Option<&Option<ShapedFontRun>> {
+        self.runs.get(&run.style)?.get(run.text)
+    }
+
+    fn insert(&mut self, run: &AsciiRun, shaped: Option<ShapedFontRun>) {
+        let runs = self.runs.entry(run.style).or_default();
+        if runs.insert(run.text.into(), shaped).is_none() {
+            self.text_len += run.text.len();
+        }
+    }
+}
+
+fn has_ascii_letters(text: &str) -> bool {
+    text.bytes().any(|byte| byte.is_ascii_alphabetic())
 }
 
 impl DirectWriteTextSystem {
@@ -204,6 +261,7 @@ impl DirectWriteTextSystem {
                 layout_line_scratch: Vec::new(),
                 glyph_utf16_starts_scratch: Vec::new(),
                 run_order_scratch: Vec::new(),
+                shaped_runs: ShapedRunCache::default(),
                 index_converter: StringIndexConverter::default(),
                 missing_glyph_sink: None,
             }),
@@ -785,6 +843,15 @@ impl DirectWriteState {
             None
         };
         if !text.contains(is_line_separator) {
+            if let Some(layout) = self.layout_line_from_shaped_runs(
+                components,
+                text,
+                font_size,
+                font_runs,
+                tab_interval,
+            )? {
+                return Ok(layout);
+            }
             return self.layout_line_without_separators(
                 components,
                 text,
@@ -846,6 +913,196 @@ impl DirectWriteState {
             text_offset += segment.len();
         }
         Ok(layout)
+    }
+
+    /// Assembles an ASCII line of several font runs from the runs shaped for earlier lines.
+    ///
+    /// DirectWrite gives the same glyphs either way: `layout_line_without_separators` alternates
+    /// the font size, so adjacent runs are never joined or kerned, and ASCII needs no reordering.
+    /// Returns `None` if the line is long or has tabs or characters its fonts lack.
+    fn layout_line_from_shaped_runs(
+        &mut self,
+        components: &DirectWriteComponents,
+        text: &str,
+        font_size: Pixels,
+        font_runs: &[FontRun],
+        tab_interval: Option<Pixels>,
+    ) -> Result<Option<LineLayout>> {
+        if font_runs.len() < 2
+            || text.len() > MAX_LINE_FROM_SHAPED_RUNS
+            || font_runs.iter().any(|run| run.len == 0)
+            || font_runs.iter().map(|run| run.len).sum::<usize>() != text.len()
+            || !text.bytes().all(|byte| matches!(byte, b' '..=b'~'))
+        {
+            return Ok(None);
+        }
+        let has_letters = has_ascii_letters(text);
+        let mut rest = text;
+        let line_runs: SmallVec<[AsciiRun; 16]> = font_runs
+            .iter()
+            .map(|run| {
+                let run_text;
+                (run_text, rest) = rest.split_at(run.len);
+                AsciiRun {
+                    text: run_text,
+                    style: ShapedRunStyle {
+                        font_id: run.font_id,
+                        font_size_bits: font_size.as_f32().to_bits(),
+                        has_letters,
+                    },
+                }
+            })
+            .collect();
+
+        if self.shaped_runs.text_len >= MAX_SHAPED_RUN_TEXT {
+            self.shaped_runs = ShapedRunCache::default();
+        }
+        if let Some(range) = self.runs_to_shape(&line_runs) {
+            let start = font_runs[..range.start].iter().map(|run| run.len).sum();
+            let len: usize = font_runs[range.clone()].iter().map(|run| run.len).sum();
+            let layout = self.layout_line_without_separators(
+                components,
+                &text[start..start + len],
+                font_size,
+                &font_runs[range.clone()],
+                tab_interval,
+            )?;
+            self.cache_shaped_runs(&line_runs[range], &layout);
+            if len == text.len() {
+                return Ok(Some(layout));
+            }
+        }
+        let Some(shaped) = line_runs
+            .iter()
+            .map(|run| self.shaped_runs.get(run)?.as_ref())
+            .collect::<Option<SmallVec<[_; 16]>>>()
+        else {
+            return Ok(None);
+        };
+
+        let mut runs = Vec::new();
+        let mut width = Pixels::ZERO;
+        let mut start = 0;
+        let mut lens = line_runs.iter().map(|run| run.text.len());
+        for group in shaped.chunk_by(|a, b| a.font_id == b.font_id) {
+            let count = group.iter().map(|run| run.glyphs.len()).sum();
+            let mut glyphs = ShapedGlyphs::with_capacity(count);
+            for (run, len) in group.iter().zip(&mut lens) {
+                for glyph in &run.glyphs {
+                    glyphs.push(ShapedGlyph {
+                        position: point(width + glyph.position.x, glyph.position.y),
+                        index: start + glyph.index,
+                        ..glyph.clone()
+                    });
+                }
+                width += run.width;
+                start += len;
+            }
+            runs.push(ShapedRun {
+                font_id: group[0].font_id,
+                glyphs,
+            });
+        }
+        let (ascent, descent) = self.line_extents(font_runs, font_size);
+        Ok(Some(LineLayout {
+            font_size,
+            width,
+            ascent,
+            descent,
+            runs,
+            len: text.len(),
+        }))
+    }
+
+    /// Returns the part of a line to shape for the runs that are not cached. It includes a run
+    /// with letters if the line has any, because they decide the script of the others.
+    fn runs_to_shape(&self, runs: &[AsciiRun]) -> Option<std::ops::Range<usize>> {
+        let is_missing = |run: &AsciiRun| self.shaped_runs.get(run).is_none();
+        let has_letters = |run: &AsciiRun| has_ascii_letters(run.text);
+        let mut start = runs.iter().position(is_missing)?;
+        let mut end = runs.iter().rposition(is_missing)? + 1;
+        if runs[start].style.has_letters && !runs[start..end].iter().any(has_letters) {
+            if let Some(ix) = runs[end..].iter().position(has_letters) {
+                end += ix + 1;
+            } else if let Some(ix) = runs[..start].iter().rposition(has_letters) {
+                start = ix;
+            }
+        }
+        Some(start..end)
+    }
+
+    /// Caches the runs of `layout`, the line that was drawn last. Runs with characters their font
+    /// lacks are cached as `None`, since the fallback is up to the whole line.
+    fn cache_shaped_runs(&mut self, runs: &[AsciiRun], layout: &LineLayout) {
+        // Adjacent font runs differ in size, so DirectWrite never draws two of them at once.
+        let mut drawn = layout.runs.iter().zip(&self.run_order_scratch).peekable();
+        let mut start = 0;
+        for run in runs {
+            let end = start + run.text.len();
+            let left = drawn
+                .peek()
+                .map_or(layout.width, |(_, (left, _))| px(*left));
+            let mut font_id = None;
+            let mut glyphs = Vec::with_capacity(run.text.len());
+            while let Some((drawn_run, _)) = drawn.next_if(|(drawn_run, _)| {
+                drawn_run
+                    .glyphs
+                    .first()
+                    .is_none_or(|glyph| glyph.index < end)
+            }) {
+                if drawn_run
+                    .glyphs
+                    .iter()
+                    .any(|glyph| glyph.index < start || glyph.index >= end)
+                {
+                    self.shaped_runs.insert(run, None);
+                    return;
+                }
+                font_id = Some(drawn_run.font_id);
+                glyphs.extend(drawn_run.glyphs.iter().map(|glyph| ShapedGlyph {
+                    position: point(glyph.position.x - left, glyph.position.y),
+                    index: glyph.index - start,
+                    ..glyph.clone()
+                }));
+            }
+            let right = drawn
+                .peek()
+                .map_or(layout.width, |(_, (left, _))| px(*left));
+            let shaped = font_id
+                .filter(|_| {
+                    run.text.chars().all(|c| {
+                        self.glyph_for_char(run.style.font_id, c)
+                            .is_some_and(|glyph| glyph != GlyphId(0))
+                    })
+                })
+                .map(|font_id| ShapedFontRun {
+                    font_id,
+                    glyphs: glyphs.into(),
+                    width: right - left,
+                });
+            self.shaped_runs.insert(run, shaped);
+            start = end;
+        }
+    }
+
+    /// Returns the ascent and descent of a line.
+    ///
+    /// They come from the requested fonts only. DirectWrite's line metrics also cover fallback
+    /// fonts, so typing a character drawn with a taller fallback font would move the whole line's
+    /// baseline. DirectWrite puts a font's line gap above the baseline, so the ascent includes it
+    /// here too.
+    fn line_extents(&self, font_runs: &[FontRun], font_size: Pixels) -> (Pixels, Pixels) {
+        font_runs.chunk_by(|a, b| a.font_id == b.font_id).fold(
+            (Pixels::ZERO, Pixels::ZERO),
+            |(ascent, descent), runs| {
+                let metrics = self.font_metrics(runs[0].font_id);
+                let scale = font_size / metrics.units_per_em as f32;
+                (
+                    ascent.max(scale * (metrics.ascent + metrics.line_gap)),
+                    descent.max(scale * -metrics.descent),
+                )
+            },
+        )
     }
 
     fn layout_line_without_separators(
@@ -2945,6 +3202,165 @@ mod tests {
             }
         }
         assert_eq!(compared, 2);
+        Ok(())
+    }
+
+    #[test]
+    fn repeated_runs_are_laid_out_like_the_whole_line() -> Result<()> {
+        const TOKENS: [&str; 24] = [
+            "self", ".", "(", ")", " ", "    ", "->", "=>", "!=", "::", "fi", "ffi", "AV", "To",
+            "let", "0x1F", "//", "\"a b\"", "www", "-", "1", "42", "{", "|",
+        ];
+        let fonts = DirectWriteTextSystem::new()?;
+        fonts.add_fonts(vec![
+            Cow::Borrowed(include_bytes!(
+                "../../../assets/fonts/lilex/Lilex-Regular.ttf"
+            )),
+            Cow::Borrowed(include_bytes!("../../gpui/test_fonts/GpuiTestColor.ttf")),
+        ])?;
+        // The last font lacks most of the characters.
+        let families = ["Lilex", "Segoe UI", "Consolas", "Arial", "GpuiTestColor"];
+        let font_ids = families
+            .into_iter()
+            .map(|family| fonts.font_id(&gpui::font(family)))
+            .collect::<Result<Vec<_>>>()?;
+        let glyphs = |line: &gpui::LineLayout| {
+            line.runs
+                .iter()
+                .flat_map(|run| run.glyphs.iter().map(|glyph| (run.font_id, glyph.clone())))
+                .collect::<Vec<_>>()
+        };
+        let mut seed = 1u32;
+        let mut random = |end: usize| {
+            seed = seed.wrapping_mul(1_103_515_245).wrapping_add(12_345);
+            (seed >> 16) as usize % end
+        };
+        for line_index in 0..4_000 {
+            let font_size = px([12., 13.5, 15.][random(3)]);
+            let mut text = String::new();
+            let mut runs = Vec::new();
+            for _ in 0..2 + random(6) {
+                let start = text.len();
+                for _ in 0..random(8).min(2) {
+                    text.push_str(TOKENS[random(TOKENS.len())]);
+                }
+                // Most lines use one font, like highlighted code.
+                let font_id = font_ids[if line_index % 2 == 0 {
+                    line_index / 2 % font_ids.len()
+                } else {
+                    random(font_ids.len())
+                }];
+                let len = text.len() - start;
+                runs.push(FontRun { font_id, len });
+            }
+
+            let expected = {
+                let mut state = fonts.state.write();
+                let interval = Some(font_size);
+                state.layout_line_without_separators(
+                    &fonts.components,
+                    &text,
+                    font_size,
+                    &runs,
+                    interval,
+                )?
+            };
+            // The second time, every run comes from the cache.
+            for _ in 0..2 {
+                let line = fonts.layout_line(&text, font_size, &runs);
+                let context = format!("{text:?} {runs:?}");
+                assert!((line.width - expected.width).abs() < px(0.001), "{context}");
+                assert_eq!(line.ascent, expected.ascent, "{context}");
+                assert_eq!(line.descent, expected.descent, "{context}");
+                let (actual, expected) = (glyphs(&line), glyphs(&expected));
+                assert_eq!(actual.len(), expected.len(), "{context}");
+                for ((font_id, glyph), (expected_font_id, expected)) in actual.iter().zip(&expected)
+                {
+                    assert_eq!(font_id, expected_font_id, "{context}");
+                    assert_eq!(glyph.id, expected.id, "{context}");
+                    assert_eq!(glyph.index, expected.index, "{context}");
+                    assert_eq!(glyph.is_emoji, expected.is_emoji, "{context}");
+                    let offset = glyph.position - expected.position;
+                    assert!(
+                        offset.x.abs() < px(0.001) && offset.y.abs() < px(0.001),
+                        "{context}: {glyph:?} instead of {expected:?}"
+                    );
+                }
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn shaped_runs_are_reused_and_bounded() -> Result<()> {
+        let fonts = DirectWriteTextSystem::new()?;
+        let font_id = fonts.font_id(&gpui::font("Consolas"))?;
+        let runs = [FontRun { font_id, len: 3 }, FontRun { font_id, len: 5 }];
+        let cached = || fonts.state.read().shaped_runs.text_len;
+        fonts.layout_line("let00000", px(16.), &runs);
+        assert_eq!(cached(), 8);
+        fonts.layout_line("let00000", px(16.), &runs);
+        assert_eq!(cached(), 8);
+        fonts.layout_line("let00001", px(16.), &runs);
+        assert_eq!(cached(), 13);
+        // Without letters the line has another script, so its runs are cached apart.
+        fonts.layout_line("12300000", px(16.), &runs);
+        assert_eq!(cached(), 21);
+        for step in 0..super::MAX_SHAPED_RUN_TEXT {
+            fonts.layout_line(&format!("let{step:05}"), px(16.), &runs);
+            assert!(cached() < super::MAX_SHAPED_RUN_TEXT + 8);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn runs_without_letters_are_shaped_next_to_one_with_letters() -> Result<()> {
+        let fonts = DirectWriteTextSystem::new()?;
+        let font_id = fonts.font_id(&gpui::font("Consolas"))?;
+        let run = |text| super::AsciiRun {
+            text,
+            style: super::ShapedRunStyle {
+                font_id,
+                font_size_bits: 16f32.to_bits(),
+                has_letters: true,
+            },
+        };
+        let [a, b] = [3, 1].map(|len| FontRun { font_id, len });
+        fonts.layout_line("let=", px(16.), &[a, b]);
+        let state = fonts.state.read();
+        let range = |texts: &[&'static str]| {
+            let runs = texts.iter().copied().map(run).collect::<Vec<_>>();
+            state.runs_to_shape(&runs)
+        };
+        assert_eq!(range(&["let", "=", "let"]), None);
+        assert_eq!(range(&["let", "=", "1", "="]), Some(0..3));
+        assert_eq!(range(&["=", "1", "=", "let", "="]), Some(1..4));
+        assert_eq!(range(&["let", "=", "x1", "="]), Some(2..3));
+        Ok(())
+    }
+
+    #[test]
+    fn shaped_runs_are_reused_after_a_font_is_added_again() -> Result<()> {
+        let fonts = DirectWriteTextSystem::new()?;
+        // DirectWrite draws with another copy than the requested one once it has 17 of them.
+        for _ in 0..20 {
+            fonts.add_fonts(vec![
+                Cow::Borrowed(include_bytes!(
+                    "../../../assets/fonts/lilex/Lilex-Regular.ttf"
+                )),
+                Cow::Borrowed(include_bytes!("../../../assets/fonts/lilex/Lilex-Bold.ttf")),
+            ])?;
+            let font_id = fonts.font_id(&Font {
+                weight: FontWeight::BOLD,
+                ..gpui::font("Lilex")
+            })?;
+            let runs = [FontRun { font_id, len: 3 }, FontRun { font_id, len: 2 }];
+            let drawn_font = || fonts.layout_line("let x", px(16.), &runs).runs[0].font_id;
+            assert_eq!(drawn_font(), drawn_font());
+            let state = fonts.state.read();
+            let runs = state.shaped_runs.runs.values();
+            assert!(runs.flat_map(|runs| runs.values()).all(Option::is_some));
+        }
         Ok(())
     }
 

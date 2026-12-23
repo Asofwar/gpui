@@ -1,0 +1,1 @@
+gpui_platform_linux: Windows on X11 keep updating while the mouse moves or scrolls fast. An app that needed longer for a mouse event than the mouse for the next one drew no frames and ran no timers or tasks until the mouse stopped. An app that falls behind the mouse now skips moves that are out of date.
