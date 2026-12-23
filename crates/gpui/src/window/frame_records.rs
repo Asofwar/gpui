@@ -1416,8 +1416,13 @@ impl FrameRecords {
     }
 
     /// Stores what prepainting `id` added to the accessibility tree.
-    pub(super) fn set_prepainted_a11y(&mut self, id: FrameRecordId, prepainted: PrepaintedA11y) {
+    pub(super) fn set_prepainted_a11y(
+        &mut self,
+        id: FrameRecordId,
+        mut prepainted: PrepaintedA11y,
+    ) {
         if !prepainted.is_empty() {
+            prepainted.frame = self.frame_generation;
             self.prepainted_a11y.insert(id, prepainted);
         }
     }
@@ -1427,6 +1432,11 @@ impl FrameRecords {
         Self::sparse_entry(&mut self.painted_a11y, self.root)
             .listeners
             .push(listener);
+    }
+
+    /// The number of the frame being drawn. A later frame has a higher one.
+    pub(super) fn frame(&self) -> u64 {
+        self.frame_generation
     }
 
     pub(super) fn prepainted_a11y(&self, id: FrameRecordId) -> Option<&PrepaintedA11y> {

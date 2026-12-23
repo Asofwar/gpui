@@ -1033,6 +1033,20 @@ impl VisualTestContext {
         self.background_executor.run_until_parked();
     }
 
+    /// Checks that the adapter of an active screen reader has the tree of the last frame.
+    /// Returns how many nodes it was given to get there.
+    #[cfg(test)]
+    pub(crate) fn assert_a11y_adapter_is_current(&mut self) -> usize {
+        let window = self.platform_window();
+        let (focus, nodes) = window.a11y_adapter_tree().unwrap();
+        self.update(|window, _| {
+            let expected = window.last_a11y_tree_update().unwrap();
+            assert_eq!(focus, expected.focus);
+            assert_eq!(nodes, expected.nodes.iter().cloned().collect());
+        });
+        window.a11y_tree_update_stats().1
+    }
+
     /// Draw an element to the window. Useful for simulating events or actions
     pub fn draw<E>(
         &mut self,

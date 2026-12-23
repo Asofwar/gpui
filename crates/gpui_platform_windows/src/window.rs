@@ -1725,11 +1725,11 @@ impl PlatformWindow for WindowsWindow {
         });
     }
 
-    fn a11y_tree_update(&self, tree_update: accesskit::TreeUpdate) {
+    fn a11y_tree_update(&self, tree_update: Box<dyn FnOnce() -> accesskit::TreeUpdate + '_>) {
         let events = self
             .state
             .a11y
-            .with_adapter(|a11y| a11y.adapter.update_if_active(|| tree_update));
+            .with_adapter(|a11y| a11y.adapter.update_if_active(tree_update));
         // Release the adapter before raising events, because
         // `events.raise()` calls `UiaRaiseAutomationPropertyChangedEvent`
         // which may send a nested `WM_GETOBJECT` back into this window

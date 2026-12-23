@@ -3,8 +3,8 @@
 //!
 //! Every frame changes one view and leaves the others as they were, like a clock, a caret or
 //! a new message in one pane of a window. `off` is the cost without assistive technology.
-//! `on` includes building the accessibility tree in GPUI, but not what a platform adapter does
-//! with it, because the benchmark platform has none.
+//! `on` includes building the accessibility tree in GPUI and updating the tree that AccessKit's
+//! platform adapters keep, but not what they tell the system about the changes.
 
 use std::{borrow::Cow, fmt, time::Duration};
 

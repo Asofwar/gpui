@@ -26,6 +26,9 @@ pub(super) struct TestWindowState {
     a11y_tree_updates: usize,
     #[cfg(any(test, feature = "bench-support"))]
     last_a11y_tree_nodes: usize,
+    /// The tree of the active adapter.
+    #[cfg(any(test, feature = "bench-support"))]
+    a11y_tree: Option<accesskit_consumer::Tree>,
     bounds: Bounds<Pixels>,
     handle: AnyWindowHandle,
     display: Rc<dyn PlatformDisplay>,
@@ -160,7 +163,7 @@ impl TestWindow {
         self.0.lock().a11y_window_bounds
     }
 
-    #[cfg(feature = "bench-support")]
+    #[cfg(any(test, feature = "bench-support"))]
     pub(crate) fn a11y_tree_update_stats(&self) -> (usize, usize) {
         let state = self.0.lock();
         (state.a11y_tree_updates, state.last_a11y_tree_nodes)
@@ -170,8 +173,14 @@ impl TestWindow {
     pub(crate) fn simulate_accessibility_activation(&self) {
         let callbacks = self.0.lock().a11y_callbacks.take();
         if let Some(callbacks) = callbacks {
-            (callbacks.activation)();
-            self.0.lock().a11y_callbacks = Some(callbacks);
+            let _initial_tree = (callbacks.activation)();
+            let mut state = self.0.lock();
+            #[cfg(any(test, feature = "bench-support"))]
+            {
+                state.a11y_tree =
+                    _initial_tree.map(|tree| accesskit_consumer::Tree::new(tree, false));
+            }
+            state.a11y_callbacks = Some(callbacks);
         }
     }
 
@@ -180,8 +189,29 @@ impl TestWindow {
         let callbacks = self.0.lock().a11y_callbacks.take();
         if let Some(callbacks) = callbacks {
             (callbacks.deactivation)();
-            self.0.lock().a11y_callbacks = Some(callbacks);
+            let mut state = self.0.lock();
+            state.a11y_tree = None;
+            state.a11y_callbacks = Some(callbacks);
         }
+    }
+
+    /// The focus and the nodes that the active adapter has.
+    #[cfg(test)]
+    pub(crate) fn a11y_adapter_tree(
+        &self,
+    ) -> Option<(
+        accesskit::NodeId,
+        std::collections::BTreeMap<accesskit::NodeId, accesskit::Node>,
+    )> {
+        let state = self.0.lock();
+        let tree = state.a11y_tree.as_ref()?.state();
+        let mut nodes = std::collections::BTreeMap::new();
+        let mut open = vec![tree.root()];
+        while let Some(node) = open.pop() {
+            nodes.insert(node.locate().0, node.data().clone());
+            open.extend(node.children());
+        }
+        Some((tree.focus_in_tree().locate().0, nodes))
     }
 
     pub(crate) fn new(
@@ -203,6 +233,8 @@ impl TestWindow {
             a11y_tree_updates: 0,
             #[cfg(any(test, feature = "bench-support"))]
             last_a11y_tree_nodes: 0,
+            #[cfg(any(test, feature = "bench-support"))]
+            a11y_tree: None,
             bounds: params.window_bounds.get_bounds(),
             display,
             platform,
@@ -603,16 +635,38 @@ impl TestWindow {
     }
 }
 
+#[cfg(any(test, feature = "bench-support"))]
+struct IgnoreA11yChanges;
+
+#[cfg(any(test, feature = "bench-support"))]
+impl accesskit_consumer::TreeChangeHandler for IgnoreA11yChanges {
+    fn node_added(&mut self, _: &accesskit_consumer::NodeRef) {}
+    fn node_updated(&mut self, _: &accesskit_consumer::NodeRef, _: &accesskit_consumer::NodeRef) {}
+    fn focus_moved(
+        &mut self,
+        _: Option<&accesskit_consumer::NodeRef>,
+        _: Option<&accesskit_consumer::NodeRef>,
+    ) {
+    }
+    fn node_removed(&mut self, _: &accesskit_consumer::NodeRef) {}
+}
+
 impl PlatformWindow for TestWindow {
     fn a11y_init(&self, callbacks: crate::A11yCallbacks) {
         self.0.lock().a11y_callbacks = Some(callbacks);
     }
 
     #[cfg(any(test, feature = "bench-support"))]
-    fn a11y_tree_update(&self, tree_update: accesskit::TreeUpdate) {
+    fn a11y_tree_update(&self, tree_update: Box<dyn FnOnce() -> accesskit::TreeUpdate + '_>) {
         let mut state = self.0.lock();
+        let tree_update = tree_update();
         state.a11y_tree_updates += 1;
         state.last_a11y_tree_nodes = tree_update.nodes.len();
+        state
+            .a11y_tree
+            .as_mut()
+            .expect("only an active adapter is given a tree")
+            .update_and_process_changes(tree_update, &mut IgnoreA11yChanges);
     }
 
     fn a11y_update_window_bounds(&self) {

@@ -40,7 +40,13 @@ test-support = [
     "dep:postage",
     "dep:web-time",
 ]
-bench-support = ["headless-renderer", "profiler", "dep:criterion", "dep:bench_metrics"]
+bench-support = [
+    "headless-renderer",
+    "profiler",
+    "dep:accesskit_consumer",
+    "dep:bench_metrics",
+    "dep:criterion",
+]
 # Preserve the published feature name while consumers migrate to `bench-support`.
 bench = ["bench-support"]
 inspector = ["gpui_macros/inspector"]
@@ -67,6 +73,7 @@ path = "src/gpui.rs"
 
 [dependencies]
 accesskit.workspace = true
+accesskit_consumer = { workspace = true, optional = true }
 anyhow.workspace = true
 async-task.workspace = true
 backtrace.workspace = true
@@ -178,6 +185,7 @@ windows = { workspace = true, features = [
 
 
 [dev-dependencies]
+accesskit_consumer.workspace = true
 backtrace.workspace = true
 env_logger.workspace = true
 futures-concurrency.workspace = true

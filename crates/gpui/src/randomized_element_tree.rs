@@ -4182,18 +4182,23 @@ mod tests {
         handle: AnyWindowHandle,
         reference: bool,
     ) -> (SceneSnapshot, Vec<HitboxSnapshot>) {
-        cx.update_window(handle, |_, window, cx| {
-            if reference {
-                window.clear_layout_cache();
-                window.refresh();
-            }
-            // Unconditional candidate draws can mask missed notifications.
-            if window.invalidator.is_dirty() {
-                window.draw(cx).clear(cx);
-            }
-            snapshot_with_hitboxes(window)
-        })
-        .unwrap()
+        let observed = cx
+            .update_window(handle, |_, window, cx| {
+                if reference {
+                    window.clear_layout_cache();
+                    window.refresh();
+                }
+                // Unconditional candidate draws can mask missed notifications.
+                if window.invalidator.is_dirty() {
+                    window.draw(cx).clear(cx);
+                }
+                snapshot_with_hitboxes(window)
+            })
+            .unwrap();
+        if observed.0.a11y.is_some() {
+            crate::VisualTestContext::from_window(handle, cx).assert_a11y_adapter_is_current();
+        }
+        observed
     }
 
     fn compare_frames(

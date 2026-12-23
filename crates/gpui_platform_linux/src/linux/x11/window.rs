@@ -2334,10 +2334,10 @@ impl PlatformWindow for X11Window {
         self.0.state.borrow_mut().accesskit_adapter = Some(adapter);
     }
 
-    fn a11y_tree_update(&self, tree_update: accesskit::TreeUpdate) {
+    fn a11y_tree_update(&self, tree_update: Box<dyn FnOnce() -> accesskit::TreeUpdate + '_>) {
         let mut state = self.0.state.borrow_mut();
         if let Some(adapter) = state.accesskit_adapter.as_mut() {
-            adapter.update_if_active(|| tree_update);
+            adapter.update_if_active(tree_update);
         }
     }
 

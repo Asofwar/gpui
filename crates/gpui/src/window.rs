@@ -73,7 +73,7 @@ use std::{
     mem,
     ops::{ControlFlow, Index, IndexMut, Range},
     rc::Rc,
-    sync::{Arc, atomic::AtomicBool},
+    sync::Arc,
     thread::AccessError,
     time::Duration,
 };
@@ -2615,12 +2615,10 @@ impl Window {
 
         let accessibility_force_disabled = cx.accessibility_force_disabled;
         let can_use_subpixel_rendering = can_use_subpixel_rendering(platform_window.as_ref());
-        let a11y_active_flag = Arc::new(AtomicBool::new(false));
+        let a11y_activation = Arc::new(a11y::A11yActivation::default());
 
         #[cfg(not(target_family = "wasm"))]
         if !accessibility_force_disabled {
-            use std::sync::atomic::Ordering::SeqCst;
-
             let mut initial_root_node = accesskit::Node::new(accesskit::Role::Window);
             if let Some(title) = &initial_window_title {
                 initial_root_node.set_label(title.to_string());
@@ -2638,10 +2636,10 @@ impl Window {
 
             platform_window.a11y_init(crate::A11yCallbacks {
                 activation: {
-                    let active_flag = a11y_active_flag.clone();
+                    let activation = a11y_activation.clone();
                     Box::new(move || {
                         log::info!("Accessibility activated");
-                        active_flag.store(true, SeqCst);
+                        activation.activate();
                         activation_sender
                             .send_blocking(())
                             .with_context(|| {
@@ -2666,10 +2664,10 @@ impl Window {
                         .log_err();
                 }),
                 deactivation: {
-                    let active_flag = a11y_active_flag.clone();
+                    let activation = a11y_activation.clone();
                     Box::new(move || {
                         log::info!("Accessibility deactivated");
-                        active_flag.store(false, SeqCst);
+                        activation.deactivate();
                         deactivation_sender
                             .send_blocking(())
                             .with_context(|| {
@@ -3371,7 +3369,7 @@ impl Window {
             #[cfg(feature = "profiler")]
             debug_frame_overlay: crate::debug_overlay::DebugFrameOverlay::new(),
             a11y: A11y::new(
-                a11y_active_flag,
+                a11y_activation,
                 accessibility_force_disabled,
                 initial_window_title,
             ),
@@ -5440,16 +5438,21 @@ impl Window {
                 Default::default()
             };
             // clear the builder state regardless
-            let tree_update = self
+            let focus = self
                 .a11y
                 .end_frame(&mut self.rendered_frame.records, frame_info);
 
             if should_send_a11y_update {
-                log::debug!(
-                    "Sending a11y tree update: {} nodes",
-                    tree_update.nodes.len()
-                );
-                self.platform_window.a11y_tree_update(tree_update);
+                let a11y = &mut self.a11y;
+                let records = &self.rendered_frame.records;
+                self.platform_window.a11y_tree_update(Box::new(|| {
+                    let tree_update = a11y.adapter_update(records, focus);
+                    log::debug!(
+                        "Sending a11y tree update: {} nodes",
+                        tree_update.nodes.len()
+                    );
+                    tree_update
+                }));
             }
         }
     }

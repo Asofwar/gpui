@@ -1498,8 +1498,10 @@ pub trait PlatformWindow: HasWindowHandle + HasDisplayHandle {
     /// Initialize the accessibility adapter with callbacks.
     fn a11y_init(&self, _callbacks: A11yCallbacks) {}
 
-    /// Provide a TreeUpdate to the accessibility adapter.
-    fn a11y_tree_update(&self, _tree_update: accesskit::TreeUpdate) {}
+    /// Provide a TreeUpdate to the accessibility adapter. The update only holds the nodes that
+    /// changed since the last one that was built, so it must only be built if the adapter
+    /// takes it.
+    fn a11y_tree_update(&self, _tree_update: Box<dyn FnOnce() -> accesskit::TreeUpdate + '_>) {}
 
     /// Inform the adapter of updated window bounds.
     fn a11y_update_window_bounds(&self) {}
