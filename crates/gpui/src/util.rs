@@ -131,7 +131,19 @@ pub(crate) fn round_half_toward_zero(value: f32) -> f32 {
     if value.abs() >= (1u32 << 23) as f32 {
         value
     } else {
-        (value.abs() - 0.5).ceil().copysign(value)
+        ceil_within_i32(value.abs() - 0.5).copysign(value)
+    }
+}
+
+/// Rounds up a value that fits in an `i32`. A result of zero may have either sign.
+#[inline]
+fn ceil_within_i32(value: f32) -> f32 {
+    // Without SSE4.1, which x86-64 doesn't guarantee, `f32::ceil` is a library call.
+    if cfg!(all(target_arch = "x86_64", not(target_feature = "sse4.1"))) && !value.is_nan() {
+        let truncated = value as i32 as f32;
+        truncated + f32::from(truncated < value)
+    } else {
+        value.ceil()
     }
 }
 

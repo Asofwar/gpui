@@ -11,7 +11,7 @@ use crate::{
 use gpui_util::collections::FxHashMap;
 use slotmap::{DefaultKey, KeyData, SecondaryMap};
 use smallvec::SmallVec;
-use std::{any::Any, fmt::Debug, ops::Range};
+use std::{any::Any, fmt::Debug, ops::Range, sync::LazyLock};
 use taffy::{
     ResolveOrZero as _, TaffyTree, TraversePartialTree as _,
     geometry::{Point as TaffyPoint, Rect as TaffyRect, Size as TaffySize},
@@ -191,8 +191,13 @@ impl CachedNode {
     const IS_REPLACED: u8 = 1 << 0;
     const FRACTIONAL_X: u8 = 1 << 1;
     const FRACTIONAL_Y: u8 = 1 << 2;
+    /// The node has the default style and no other, so it needn't be compared with a request for it.
+    const UNSTYLED: u8 = 1 << 3;
 
     fn flags_for(request: LayoutRequest<'_>) -> u8 {
+        if request.is_unstyled() {
+            return Self::UNSTYLED;
+        }
         let mut flags = 0;
         if request.is_replaced {
             flags |= Self::IS_REPLACED;
@@ -204,6 +209,10 @@ impl CachedNode {
             flags |= Self::FRACTIONAL_Y;
         }
         flags
+    }
+
+    fn is_unstyled(&self) -> bool {
+        self.flags & Self::UNSTYLED != 0
     }
 
     fn is_replaced(&self) -> bool {
@@ -533,8 +542,11 @@ impl TaffyLayoutEngine {
                 "layout node requested twice in one frame"
             );
             let old_is_replaced = node.is_replaced();
+            let was_unstyled = node.is_unstyled();
             node.flags = CachedNode::flags_for(style);
-            if !taffy_style_matches(
+            if was_unstyled && node.is_unstyled() {
+                // Neither the rem size nor the scale factor changes the default style.
+            } else if !taffy_style_matches(
                 taffy.style(id).expect(EXPECT_MESSAGE),
                 style,
                 wraps_fractions,
@@ -617,6 +629,7 @@ impl TaffyLayoutEngine {
             style.size.height = taffy::style::Dimension::length(height.max(0.0));
         }
         self.taffy.set_style(id.0, style).expect(EXPECT_MESSAGE);
+        self.cache.nodes[node_key(id.0)].flags &= !CachedNode::UNSTYLED;
     }
 
     // Used to understand performance
@@ -1266,6 +1279,22 @@ pub(crate) struct LayoutRequest<'a> {
     /// Whether the caller computed the sides from the ratio, so that it still applies when
     /// layout changes one of them.
     pub sides_follow_ratio: bool,
+}
+
+static DEFAULT_STYLE: LazyLock<Style> = LazyLock::new(Style::default);
+
+impl LayoutRequest<'static> {
+    /// Requests the default style. A node that has it already is found to match without comparing
+    /// each field, unlike with `&Style::default()`.
+    pub(crate) fn unstyled() -> Self {
+        Self::from(&*DEFAULT_STYLE)
+    }
+}
+
+impl LayoutRequest<'_> {
+    fn is_unstyled(&self) -> bool {
+        std::ptr::eq(self.style, &*DEFAULT_STYLE) && !self.is_replaced && !self.sides_follow_ratio
+    }
 }
 
 impl<'a> From<&'a Style> for LayoutRequest<'a> {
@@ -2084,6 +2113,56 @@ mod tests {
             [false, false, true, false, true],
             "measurements per frame: {measurements:?}"
         );
+    }
+
+    #[crate::test]
+    fn text_and_a_styled_element_take_turns(cx: &mut TestAppContext) {
+        let with_child = |child: fn() -> AnyElement| {
+            frame(move |_| {
+                div()
+                    .flex()
+                    .child(child())
+                    .child(div().size(px(5.)).debug_selector(|| "after".into()))
+                    .into_any_element()
+            })
+        };
+        let text = || with_child(|| "text".into_any_element());
+        let styled = || {
+            with_child(|| {
+                div()
+                    .size(px(30.))
+                    .debug_selector(|| "styled".into())
+                    .into_any_element()
+            })
+        };
+        assert_frames_match_uncached(cx, vec![text(), text(), styled(), text(), text()]);
+    }
+
+    #[crate::test]
+    fn text_as_the_window_root_follows_the_window_size(cx: &mut TestAppContext) {
+        struct Root(Rc<RefCell<TextLayout>>);
+
+        impl Render for Root {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                let text = StyledText::new("text");
+                self.0.replace(text.layout().clone());
+                text
+            }
+        }
+
+        let layout = Rc::new(RefCell::new(StyledText::new("").layout().clone()));
+        let (_, cx) = cx.add_window_view({
+            let layout = layout.clone();
+            move |_, _| Root(layout)
+        });
+        for window_size in [size(px(300.), px(200.)), size(px(120.), px(80.))] {
+            cx.simulate_resize(window_size);
+            cx.update(|window, cx| {
+                window.refresh();
+                window.draw(cx).clear(cx);
+            });
+            assert_eq!(layout.borrow().bounds().size, window_size);
+        }
     }
 
     #[crate::test]
