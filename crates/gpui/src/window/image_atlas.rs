@@ -429,13 +429,13 @@ impl WindowImageAtlasCache {
 /// Each output pixel is the average of the source pixels it covers. Straight-alpha pixels are weighted by their alpha.
 fn shrink_to_fit(
     size: Size<DevicePixels>,
-    pixels: &[u8],
+    pixels: Cow<'_, [u8]>,
     premultiplied: bool,
     max_dimension: DevicePixels,
 ) -> (Size<DevicePixels>, Cow<'_, [u8]>) {
     let longest = size.width.max(size.height);
     if longest <= max_dimension || max_dimension.0 <= 0 {
-        return (size, Cow::Borrowed(pixels));
+        return (size, pixels);
     }
     let shrunk = size.map(|side| {
         let side = i64::from(side.0) * i64::from(max_dimension.0) / i64::from(longest.0);
@@ -533,7 +533,7 @@ impl Window {
                     .sprite_atlas
                     .get_or_insert_with(params.into(), &mut || {
                         let bytes = image
-                            .as_bytes(frame_index)
+                            .pixels(frame_index)
                             .expect("It's the caller's job to pass a valid frame index");
                         let size = image.size(frame_index);
                         let premultiplied = image.is_premultiplied(frame_index);
@@ -1714,7 +1714,7 @@ mod tests {
         let pixels = [visible, clear, visible, clear];
         let (_, result) = super::shrink_to_fit(
             size(DevicePixels(4), DevicePixels(1)),
-            pixels.as_flattened(),
+            Cow::Borrowed(pixels.as_flattened()),
             false,
             DevicePixels(3),
         );
@@ -1761,6 +1761,42 @@ mod tests {
                 *atlas.last_pixels.borrow(),
                 [0, 0, 128, 128, 0, 255, 0, 255]
             );
+        });
+    }
+
+    #[cfg(feature = "image")]
+    #[gpui::test]
+    fn painting_a_decoded_animation_doesnt_keep_its_expanded_frames(cx: &mut TestAppContext) {
+        use crate::ImageDecoder as _;
+
+        let mut gif = Vec::new();
+        let mut encoder = image::codecs::gif::GifEncoder::new(&mut gif);
+        for color in [[255, 0, 0, 255], [0, 255, 0, 255]] {
+            let frame = image::RgbaImage::from_pixel(20, 1, image::Rgba(color));
+            encoder.encode_frame(image::Frame::new(frame)).unwrap();
+        }
+        drop(encoder);
+        let image = crate::DefaultImageDecoder
+            .decode(&gif, None, crate::ImageDecodeLimits::default())
+            .unwrap()
+            .unwrap();
+        let image = Arc::new(image);
+        let atlas = Rc::new(ImageUploadAtlas::default());
+        let frame_index = Rc::new(Cell::new(0));
+        let window = cx.add_empty_window();
+        window.update(|window, cx| {
+            window.sprite_atlas = atlas.clone();
+            window.replace_root(cx, |_, _| AtlasTestView {
+                image: Some(image.clone()),
+                frame_index: frame_index.clone(),
+                cached_child: None,
+            });
+            for (index, color) in [[0, 0, 255, 255], [0, 255, 0, 255]].into_iter().enumerate() {
+                frame_index.set(index);
+                window.draw(cx).clear(cx);
+                assert_eq!(*atlas.last_pixels.borrow(), color.repeat(20));
+                assert!(matches!(image.pixels(index), Some(Cow::Owned(_))));
+            }
         });
     }
 
