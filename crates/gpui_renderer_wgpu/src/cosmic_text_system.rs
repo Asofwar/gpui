@@ -1825,6 +1825,28 @@ impl CosmicTextSystemState {
         layout.descent = layout.descent.max(segment.descent);
     }
 
+    /// The font that most of a line is in. Its attributes become the default ones of the line.
+    ///
+    /// cosmic-text adds every attribute that differs from the default to the key of a shaped word,
+    /// and looks up an empty word before a word that is not ASCII and starts with such attributes.
+    ///
+    /// Returns `None` if some of the text has no font. It keeps the attributes of [`Attrs::new`].
+    fn main_font(&self, text: &str, font_runs: &[FontRun]) -> Option<FontId> {
+        let mut lengths = SmallVec::<[(FontId, usize); 4]>::new();
+        for run in font_runs.iter().filter(|run| run.len > 0) {
+            match lengths
+                .iter_mut()
+                .find(|(font_id, _)| *font_id == run.font_id)
+            {
+                Some((_, len)) => *len += run.len,
+                None => lengths.push((run.font_id, run.len)),
+            }
+        }
+        let covered_len = lengths.iter().map(|(_, len)| len).sum::<usize>();
+        let (font_id, _) = lengths.into_iter().max_by_key(|(_, len)| *len)?;
+        (covered_len == text.len()).then_some(font_id)
+    }
+
     fn layout_line_no_separators(
         &mut self,
         text: &str,
@@ -1832,7 +1854,15 @@ impl CosmicTextSystemState {
         font_runs: &[FontRun],
         first_segment: bool,
     ) -> LineLayout {
-        let mut attrs_list = AttrsList::new(&Attrs::new());
+        let main_font = self
+            .main_font(text, font_runs)
+            .and_then(|font_id| Some((font_id, self.font_match_properties(font_id)?)));
+        let mut attrs_list = AttrsList::new(&match &main_font {
+            Some((font_id, properties)) => {
+                properties.attributes(*font_id, &properties.primary_family_name)
+            }
+            None => Attrs::new(),
+        });
         let mut offs = 0;
         let mut max_ascent = 0.0f32;
         let mut max_descent = 0.0f32;
@@ -1912,6 +1942,16 @@ impl CosmicTextSystemState {
             .is_some_and(|(range, _)| *range != (0..text.len()));
         let shared_words = mark_right_to_left_spans(text, offs, &mut attrs_list)
             .then(|| std::mem::take(&mut self.font_system.shape_run_cache));
+        // cosmic-text compares every span with every word, also when it repeats the default.
+        let is_default_only = attrs_list
+            .spans_iter()
+            .exactly_one()
+            .is_ok_and(|(range, attrs)| {
+                *range == (0..text.len()) && attrs.as_attrs() == attrs_list.defaults()
+            });
+        if is_default_only {
+            attrs_list.clear_spans();
+        }
 
         if offs < text.len() {
             self.ensure_default_system_font_promoted();
@@ -4816,21 +4856,72 @@ mod tests {
         Ok(())
     }
 
+    /// Whether a line that is mostly in the given font can reuse the shape of a word in that font.
+    fn is_word_cached(text_system: &CosmicTextSystem, font_id: FontId, word: &str) -> bool {
+        let mut state = text_system.0.write();
+        let properties = state.font_match_properties(font_id).unwrap();
+        let attrs = properties.attributes(font_id, &properties.primary_family_name);
+        let key = cosmic_text::ShapeRunKey {
+            text: word.to_string(),
+            default_attrs: cosmic_text::AttrsOwned::new(&attrs),
+            attrs_spans: Vec::new(),
+        };
+        state.font_system.shape_run_cache.get(&key).is_some()
+    }
+
+    #[test]
+    fn lines_with_another_font_share_the_words_of_their_main_font() -> Result<()> {
+        let text_system = text_system()?;
+        text_system.add_fonts(vec![Cow::Borrowed(LILEX)])?;
+        let main = text_system.font_id(&gpui::font("IBM Plex Sans"))?;
+        let other = text_system.font_id(&gpui::font("Lilex"))?;
+        let run = |len, font_id| FontRun { len, font_id };
+
+        // The main font has two shorter parts in the last line.
+        text_system.layout_line("Name: first", gpui::px(14.), &[run(5, other), run(6, main)]);
+        text_system.layout_line("second code", gpui::px(14.), &[run(7, main), run(4, other)]);
+        text_system.layout_line(
+            "some third text",
+            gpui::px(14.),
+            &[run(4, main), run(7, other), run(4, main)],
+        );
+        for word in ["first", "second", "some", "text"] {
+            assert!(is_word_cached(&text_system, main, word), "{word}");
+        }
+        for word in ["Name:", "code", "third"] {
+            assert!(!is_word_cached(&text_system, main, word), "{word}");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn a_word_in_two_fonts_keeps_both() -> Result<()> {
+        let text_system = text_system()?;
+        text_system.add_fonts(vec![Cow::Borrowed(LILEX)])?;
+        let first = text_system.font_id(&gpui::font("IBM Plex Sans"))?;
+        let second = text_system.font_id(&gpui::font("Lilex"))?;
+        for text in ["hello", "\u{43f}\u{440}\u{438}\u{432}\u{435}"] {
+            for split in 1..text.chars().count() {
+                let split = text.char_indices().nth(split).unwrap().0;
+                let runs = [(split, first), (text.len() - split, second)]
+                    .map(|(len, font_id)| FontRun { len, font_id });
+                let layout = text_system.layout_line(text, gpui::px(14.), &runs);
+                let fonts = layout
+                    .runs
+                    .iter()
+                    .map(|run| (run.font_id, run.glyphs[0].index))
+                    .collect::<Vec<_>>();
+                assert_eq!(fonts, [(first, 0), (second, split)], "{text:?} at {split}");
+            }
+        }
+        Ok(())
+    }
+
     #[test]
     fn shaped_words_are_trimmed_and_follow_font_changes() -> Result<()> {
         let text_system = text_system()?;
         let font_id = text_system.font_id(&gpui::font("IBM Plex Sans"))?;
-        let is_cached = |word: &str| {
-            let mut state = text_system.0.write();
-            let properties = state.font_match_properties(font_id).unwrap();
-            let attrs = properties.attributes(font_id, &properties.primary_family_name);
-            let key = cosmic_text::ShapeRunKey {
-                text: word.to_string(),
-                default_attrs: cosmic_text::AttrsOwned::new(&Attrs::new()),
-                attrs_spans: vec![(0..word.len(), cosmic_text::AttrsOwned::new(&attrs))],
-            };
-            state.font_system.shape_run_cache.get(&key).is_some()
-        };
+        let is_cached = |word: &str| is_word_cached(&text_system, font_id, word);
         layout_text(&text_system, "first")?;
         assert!(is_cached("first"));
         for line in 0..4_000 {
