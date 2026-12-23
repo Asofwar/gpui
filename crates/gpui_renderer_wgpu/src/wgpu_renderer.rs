@@ -728,8 +728,10 @@ mod custom;
 mod effect;
 mod group_targets;
 mod kept_frame;
+mod still_layers;
 use group_targets::GroupTargetPool;
 use kept_frame::{KeptFrame, uncovered};
+use still_layers::{KeptLayers, StillLayers};
 struct WgpuRendererCore {
     custom: custom::Cache,
     effects: effect::Effects,
@@ -758,6 +760,7 @@ struct WgpuRendererCore {
     damage: FrameDamage,
     /// Whether the last frame changed most of the window.
     mostly_changed: bool,
+    still_layers: StillLayers,
     target_format: wgpu::TextureFormat,
     max_texture_size: u32,
     group_targets: GroupTargetPool,
@@ -1938,6 +1941,7 @@ impl WgpuRenderer {
             self.failed_frame_count += 1;
             // The frame that failed may be missing from it.
             core.kept_frame = None;
+            core.still_layers = StillLayers::default();
             log::error!(
                 "GPU error during frame (failure {} of 10): {error}",
                 self.failed_frame_count
@@ -2172,6 +2176,7 @@ impl WgpuRendererCore {
             kept_frame: None,
             damage: FrameDamage::default(),
             mostly_changed: false,
+            still_layers: StillLayers::default(),
             target_format,
             max_texture_size,
             group_targets: GroupTargetPool::new(),
@@ -2190,6 +2195,7 @@ impl WgpuRendererCore {
         alpha_mode: wgpu::CompositeAlphaMode,
     ) {
         self.kept_frame = None;
+        self.still_layers = StillLayers::default();
         self.rebuild_pipelines_with_depth(
             surface_format,
             alpha_mode,
@@ -2245,6 +2251,7 @@ impl WgpuRendererCore {
             clear_color,
             None,
             None,
+            None,
             queries,
         )
     }
@@ -2258,7 +2265,8 @@ impl WgpuRendererCore {
     }
 
     /// Draws the parts of `scene` in `damage`, or all of it, and then copies `target` to
-    /// `copy_to`.
+    /// `copy_to`. The first layers of `scene` are copied from `layers`, which has to be made for
+    /// them, or are drawn to it first if it is new.
     fn render_frame_damaged(
         &mut self,
         scene: &Scene,
@@ -2268,6 +2276,7 @@ impl WgpuRendererCore {
         clear_color: wgpu::Color,
         damage: Option<&[Bounds<DevicePixels>]>,
         copy_to: Option<&wgpu::Texture>,
+        layers: Option<&KeptLayers>,
         queries: Option<&mut (dyn FrameQueries + 'static)>,
     ) -> Result<()> {
         anyhow::ensure!(
@@ -2307,6 +2316,7 @@ impl WgpuRendererCore {
             clear_color,
             damage,
             copy_to,
+            layers,
             queries,
         )
         .inspect_err(|_| {
@@ -2325,6 +2335,7 @@ impl WgpuRendererCore {
         clear_color: wgpu::Color,
         damage: Option<&[Bounds<DevicePixels>]>,
         copy_to: Option<&wgpu::Texture>,
+        layers: Option<&KeptLayers>,
         queries: Option<&mut (dyn FrameQueries + 'static)>,
     ) -> Result<()> {
         self.group_targets.prepare(
@@ -2341,6 +2352,7 @@ impl WgpuRendererCore {
             clear_color,
             damage,
             copy_to,
+            layers,
             queries,
         );
         let partial = self.instance_scratch.active;
@@ -2373,6 +2385,7 @@ impl WgpuRendererCore {
         clear_color: wgpu::Color,
         damage: Option<&[Bounds<DevicePixels>]>,
         copy_to: Option<&wgpu::Texture>,
+        layers: Option<&KeptLayers>,
         mut queries: Option<&mut (dyn FrameQueries + 'static)>,
     ) -> Result<Option<wgpu::SubmissionIndex>> {
         let depth_scale = quad_depth_scale(scene.quads.len());
@@ -2448,10 +2461,36 @@ impl WgpuRendererCore {
             effects_on,
             reads_frame.then_some(frame_texture),
         );
+        let mut part = ScenePart::whole(scene);
+        if let Some(layers) = layers {
+            if layers.is_new {
+                debug_assert!(matches!(scissors.as_slice(), [None]));
+                self.encode_scene(
+                    &mut encoder,
+                    scene,
+                    layers.part(),
+                    &instance_bindings,
+                    &layers.texture,
+                    &layers.view,
+                    &depth_view,
+                    size,
+                    depth_scale,
+                    clear_color,
+                    effects_on,
+                    None,
+                    &mut None,
+                )?;
+            }
+            part = layers.part_above(scene);
+        }
         for scissor in scissors {
+            if let Some(layers) = layers {
+                layers.copy_to(&mut encoder, frame_texture, scissor);
+            }
             self.encode_scene(
                 &mut encoder,
                 scene,
+                part.clone(),
                 &instance_bindings,
                 frame_texture,
                 frame_view,
@@ -2478,11 +2517,12 @@ impl WgpuRendererCore {
             .submit(std::iter::once(encoder.finish())))
     }
 
-    /// Draws the part of `scene` in `scissor`, or all of it.
+    /// Draws `part` of `scene` in `scissor`, or everywhere.
     fn encode_scene(
         &mut self,
         encoder: &mut wgpu::CommandEncoder,
         scene: &Scene,
+        part: ScenePart,
         instance_bindings: &InstanceBindings,
         frame_texture: &wgpu::Texture,
         frame_view: &wgpu::TextureView,
@@ -2542,7 +2582,7 @@ impl WgpuRendererCore {
         let _ = compiled_pipelines;
 
         {
-            let color_load = if scissor.is_some() {
+            let color_load = if scissor.is_some() || part.has_below {
                 wgpu::LoadOp::Load
             } else {
                 wgpu::LoadOp::Clear(clear_color)
@@ -2554,12 +2594,14 @@ impl WgpuRendererCore {
             pass.set_bind_group(0, &self.resources().globals_bind_group, &[]);
             self.draw_opaque_quads(
                 &scene.quads,
-                0..painted,
+                part.quads.start..painted.min(part.quads.end),
                 damage_rect,
                 instance_bindings,
                 &mut pass,
             );
-            if let Some((x, y, w, h)) = scissor {
+            if let Some((x, y, w, h)) = scissor
+                && !part.has_below
+            {
                 // The quads above an effect aren't drawn yet, and it would read what they will hide.
                 for (x, y, w, h) in uncovered(&scene.quads[..painted], (x, y, w, h)) {
                     let pipeline = if clear_color.a >= 1.0 {
@@ -2589,7 +2631,7 @@ impl WgpuRendererCore {
             let mut quad_cursor: u32 = 0;
             let mut path_tile_cursor = 0;
             let mut last_depth: Option<(f32, f32)> = None;
-            for batch in scene.batches() {
+            for batch in scene.batches().take(part.batches) {
                 // Quad shaders assign each quad its own depth.
                 // In every other batch type, the depth is fixed to the position of the quad cursor.
                 let (minimum_depth, maximum_depth) = if matches!(&batch, PrimitiveBatch::Quads(_)) {
@@ -2613,6 +2655,7 @@ impl WgpuRendererCore {
                 match batch {
                     PrimitiveBatch::Quads(range) => {
                         quad_cursor += range.len() as u32;
+                        let range = overlap(range, &part.quads);
                         let range = instance_bindings.quad_instance_range(range);
                         if range.is_empty() {
                             continue;
@@ -2815,6 +2858,7 @@ impl WgpuRendererCore {
                         )?;
                     }
                     PrimitiveBatch::PolychromeSprites { texture_id, range } => {
+                        let range = overlap(range, &part.polychrome_sprites);
                         let (items, range) = if compacted {
                             (
                                 self.instance_scratch
@@ -3753,6 +3797,7 @@ impl WgpuRendererCore {
     fn release_surface_attachments(&mut self) {
         self.depth_texture = None;
         self.kept_frame = None;
+        self.still_layers = StillLayers::default();
         self.group_targets.release_unused(&self.resources.device);
         self.path_scratch.release();
         self.instance_scratch.release();
@@ -4357,6 +4402,7 @@ impl WgpuHeadlessRenderer {
             wgpu::Color::BLACK,
             effective_damage.as_ref().map(std::slice::from_ref),
             None,
+            None,
             queries,
         );
         #[cfg(feature = "bench-support")]
@@ -4615,6 +4661,33 @@ fn is_opaque_solid_quad(quad: &gpui::Quad) -> bool {
 #[inline]
 fn is_non_solid_quad(quad: &gpui::Quad) -> bool {
     quad.background.as_solid().is_none()
+}
+
+/// The first layers of a scene, the rest of it, or all of it.
+#[derive(Clone)]
+struct ScenePart {
+    /// Whether the target already shows the layers below this part.
+    has_below: bool,
+    quads: Range<usize>,
+    polychrome_sprites: Range<usize>,
+    /// How many of the scene's batches to go through.
+    batches: usize,
+}
+
+impl ScenePart {
+    fn whole(scene: &Scene) -> Self {
+        Self {
+            has_below: false,
+            quads: 0..scene.quads.len(),
+            polychrome_sprites: 0..scene.polychrome_sprites.len(),
+            batches: usize::MAX,
+        }
+    }
+}
+
+fn overlap(range: Range<usize>, other: &Range<usize>) -> Range<usize> {
+    let start = range.start.max(other.start);
+    start..range.end.min(other.end).max(start)
 }
 
 fn instance_range(range: Range<usize>) -> Range<u32> {
@@ -6406,6 +6479,7 @@ mod tests {
                 Some(rectangles),
                 None,
                 None,
+                None,
             )?;
             let partial = renderer.read_image()?;
             let full = renderer.render_scene_to_image(&scene, viewport)?;
@@ -7164,6 +7238,7 @@ mod tests {
                     viewport,
                     wgpu::Color::BLACK,
                     Some(regions),
+                    None,
                     None,
                     None,
                 )?;

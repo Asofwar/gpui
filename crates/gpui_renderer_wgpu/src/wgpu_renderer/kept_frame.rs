@@ -1,4 +1,4 @@
-use super::{Scissor, WgpuRendererCore, effect};
+use super::{KeptLayers, Scissor, WgpuRendererCore, effect};
 use anyhow::Result;
 use gpui::{
     Bounds, Corners, DevicePixels, Edges, FrameTarget, MAX_DAMAGE_REGIONS, Quad, Scene, Size,
@@ -23,7 +23,9 @@ impl KeptFrame {
             sample_count: 1,
             dimension: wgpu::TextureDimension::D2,
             format,
-            usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT
+                | wgpu::TextureUsages::COPY_SRC
+                | wgpu::TextureUsages::COPY_DST,
             view_formats: &[],
             texture_binding_view_dimension: None,
         });
@@ -41,7 +43,8 @@ impl WgpuRendererCore {
     ///
     /// A frame is kept from the second one in a row that changes little, until two in a row
     /// change most of the window, as in a scrolling one. Without a kept frame, everything is
-    /// drawn to the target itself.
+    /// drawn to the target itself, except for the [`StillLayers`](super::StillLayers), which are
+    /// copied.
     pub(super) fn render_changes(
         &mut self,
         scene: &Scene,
@@ -54,17 +57,14 @@ impl WgpuRendererCore {
             width: DevicePixels(extent.width as i32),
             height: DevicePixels(extent.height as i32),
         };
-        let damage = self.damage.advance(
-            scene,
-            &self.atlas.take_changes(),
-            FrameTarget {
-                width: extent.width,
-                height: extent.height,
-                clear_color: [clear_color.r, clear_color.g, clear_color.b, clear_color.a]
-                    .map(|channel| channel as f32),
-            },
-            1,
-        );
+        let atlas_changes = self.atlas.take_changes();
+        let frame_target = FrameTarget {
+            width: extent.width,
+            height: extent.height,
+            clear_color: [clear_color.r, clear_color.g, clear_color.b, clear_color.a]
+                .map(|channel| channel as f32),
+        };
+        let damage = self.damage.advance(scene, &atlas_changes, frame_target, 1);
         let regions = damage
             .separate_regions()
             .into_iter()
@@ -90,27 +90,49 @@ impl WgpuRendererCore {
         } else {
             kept.is_some()
         };
-        if !keep {
-            return self.render_frame(scene, target, target_view, size, clear_color, None);
+        let device = &self.resources.device;
+        let layers = self
+            .still_layers
+            .advance(scene, &atlas_changes, frame_target, &regions);
+        let mut layers = (layers > 0).then(|| {
+            self.still_layers.take(layers).unwrap_or_else(|| {
+                KeptLayers::new(device, self.target_format, extent, scene, layers)
+            })
+        });
+        if keep {
+            // A new texture needs the whole scene.
+            let is_new = kept.is_none() || layers.as_ref().is_some_and(|layers| layers.is_new);
+            let damage = (!is_new).then_some(regions.as_slice());
+            let kept = kept.unwrap_or_else(|| KeptFrame::new(device, self.target_format, extent));
+            self.render_frame_damaged(
+                scene,
+                &kept.texture,
+                &kept.view,
+                size,
+                clear_color,
+                damage,
+                Some(target),
+                layers.as_ref(),
+                None,
+            )?;
+            self.kept_frame = Some(kept);
+        } else {
+            self.render_frame_damaged(
+                scene,
+                target,
+                target_view,
+                size,
+                clear_color,
+                None,
+                None,
+                layers.as_ref(),
+                None,
+            )?;
         }
-        let (kept, regions) = match kept {
-            Some(kept) => (kept, Some(regions)),
-            None => {
-                let device = &self.resources.device;
-                (KeptFrame::new(device, self.target_format, extent), None)
-            }
-        };
-        self.render_frame_damaged(
-            scene,
-            &kept.texture,
-            &kept.view,
-            size,
-            clear_color,
-            regions.as_deref(),
-            Some(target),
-            None,
-        )?;
-        self.kept_frame = Some(kept);
+        if let Some(layers) = &mut layers {
+            layers.is_new = false;
+        }
+        self.still_layers.kept = layers;
         Ok(())
     }
 }
@@ -798,6 +820,190 @@ mod tests {
                 (left..left + width).contains(&x) && (top..top + height).contains(&y)
             }));
         }
+    }
+
+    fn image(bounds: Bounds<ScaledPixels>, tile: AtlasTile, opacity: f32) -> Primitive {
+        PolychromeSprite {
+            order: 0,
+            corner_curve: Default::default(),
+            pad: 0,
+            grayscale: false.into(),
+            opacity,
+            bounds,
+            content_mask: ContentMask { bounds },
+            corner_radii: Corners::default(),
+            tile,
+        }
+        .into()
+    }
+
+    fn keeps_layers(renderer: &WgpuHeadlessRenderer) -> bool {
+        renderer.core.still_layers.kept.is_some()
+    }
+
+    #[test]
+    fn copying_still_layers_matches_drawing_them() -> Result<()> {
+        let mut renderer = renderer(128, 128)?;
+        let tile = insert_image(&renderer, 1, [40, 90, 200, 255])?;
+        let window = bounds(0.0, 0.0, 128.0, 128.0);
+        let (mut copied, mut copied_in_part) = (0, 0);
+        for seed in 1..=6 {
+            let mut scenes = ChangingScene::new(seed, tile);
+            if seed % 2 == 0 {
+                scenes = scenes.with_effects();
+            }
+            for frame in 0..100 {
+                // The layers change now and then, and what is above them changes in every frame.
+                let step = (frame / 25) as f32;
+                let mut layers = vec![image(window, tile, 0.4 + 0.1 * step)];
+                if seed % 3 != 0 {
+                    layers.insert(0, quad(window, gpui::hsla(0.1 * step, 0.4, 0.7, 1.0)));
+                }
+                if seed % 3 == 2 {
+                    layers.push(quad(window, gpui::hsla(0.6, 0.4, 0.7, 0.3)));
+                }
+                if frame % 25 < 8 {
+                    // Most of the window changes in these frames, and little in the ones after.
+                    let shade = (frame % 25) as f32 / 25.0;
+                    layers.push(quad(window, gpui::hsla(0.3, 0.4, shade, 0.5)));
+                }
+                let scene = scenes.next_frame_above(layers);
+                let (partial, full) = partial_and_full(&mut renderer, &scene)?;
+                assert!(partial == full, "frame {frame} of seed {seed} differs");
+                if keeps_layers(&renderer) {
+                    copied += 1;
+                    copied_in_part += usize::from(renderer.core.kept_frame.is_some());
+                }
+            }
+        }
+        assert!(
+            copied > 400 && copied_in_part > 250,
+            "too few frames to compare: {copied}, {copied_in_part}"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn still_layers_are_drawn_once() -> Result<()> {
+        let mut renderer = renderer(64, 64)?;
+        let window = bounds(0.0, 0.0, 64.0, 64.0);
+        let tile = insert_image(&renderer, 1, [40, 90, 200, 255])?;
+        let make_scene = |x: f32| {
+            scene([
+                quad(window, gpui::blue()),
+                image(window, tile, 0.5),
+                quad(bounds(x, 0.0, 60.0, 64.0), gpui::red().opacity(0.5)),
+            ])
+        };
+        for frame in 0..4 {
+            assert_eq!(keeps_layers(&renderer), frame > 2, "before frame {frame}");
+            let (partial, full) = partial_and_full(&mut renderer, &make_scene(frame as f32))?;
+            assert!(partial == full, "frame {frame} differs");
+        }
+        // Whatever is in their texture shows up in the frames that follow.
+        let kept = renderer.core.still_layers.kept.as_ref();
+        let kept = kept.context("no layers are kept")?;
+        let (texture, view) = (kept.texture.clone(), kept.view.clone());
+        renderer.core.render_frame(
+            &scene([quad(window, gpui::green())]),
+            &texture,
+            &view,
+            device_size(64, 64),
+            wgpu::Color::BLACK,
+            None,
+        )?;
+        for frame in 0..3 {
+            let copied = redraw_changes(&mut renderer, &make_scene(frame as f32))?;
+            let expected = scene([
+                quad(window, gpui::green()),
+                quad(
+                    bounds(frame as f32, 0.0, 60.0, 64.0),
+                    gpui::red().opacity(0.5),
+                ),
+            ]);
+            let expected = renderer.render_scene_to_image(&expected, device_size(64, 64))?;
+            assert!(copied == expected, "frame {frame} draws the layers again");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn still_layers_are_drawn_again_when_their_atlas_tile_is_replaced() -> Result<()> {
+        let mut renderer = renderer(64, 64)?;
+        let window = bounds(0.0, 0.0, 64.0, 64.0);
+        // Another picture keeps the texture of the atlas in use.
+        insert_image(&renderer, 2, [0, 0, 0, 255])?;
+        let tile = insert_image(&renderer, 1, [40, 90, 200, 255])?;
+        let make_scene = |x: f32| {
+            scene([
+                image(window, tile, 1.0),
+                quad(bounds(x, 0.0, 60.0, 64.0), gpui::red().opacity(0.5)),
+            ])
+        };
+        for frame in 0..4 {
+            redraw_changes(&mut renderer, &make_scene(frame as f32))?;
+        }
+        assert!(keeps_layers(&renderer));
+        renderer.core.atlas.remove(&image_key(1));
+        let replaced = insert_image(&renderer, 1, [200, 90, 40, 255])?;
+        assert_eq!(
+            replaced.bounds, tile.bounds,
+            "the atlas should reuse the tile"
+        );
+        let (partial, full) = partial_and_full(&mut renderer, &make_scene(1.0))?;
+        assert!(partial == full, "the old picture is still there");
+        Ok(())
+    }
+
+    #[test]
+    fn only_layers_that_save_work_are_kept() -> Result<()> {
+        let mut renderer = renderer(64, 64)?;
+        let window = bounds(0.0, 0.0, 64.0, 64.0);
+        let tile = insert_image(&renderer, 1, [40, 90, 200, 255])?;
+        let veil = |x: usize| {
+            let bounds = bounds(x as f32, 0.0, 60.0, 64.0);
+            quad(bounds, gpui::red().opacity(0.5))
+        };
+        let caret = |x: usize| quad(bounds(x as f32, 0.0, 2.0, 8.0), gpui::black());
+        let cases: [(&str, bool, &dyn Fn(usize) -> Vec<Primitive>); 7] = [
+            ("a wallpaper", true, &|frame| {
+                vec![image(window, tile, 1.0), veil(frame)]
+            }),
+            ("a plain background", false, &|frame| {
+                vec![quad(window, gpui::blue()), veil(frame)]
+            }),
+            ("a small picture", false, &|frame| {
+                vec![image(bounds(0.0, 0.0, 20.0, 20.0), tile, 1.0), veil(frame)]
+            }),
+            ("a moving picture", false, &|frame| {
+                vec![image(window, tile, 0.5 + 0.01 * frame as f32), veil(0)]
+            }),
+            ("a hidden wallpaper", false, &|frame| {
+                vec![
+                    image(window, tile, 1.0),
+                    quad(window, gpui::blue()),
+                    veil(frame),
+                ]
+            }),
+            ("a wallpaper beside what changes", false, &|frame| {
+                let panel = bounds(0.0, 0.0, 60.0, 64.0);
+                let color = gpui::hsla(0.1 * frame as f32, 1.0, 0.5, 1.0);
+                vec![image(window, tile, 1.0), quad(panel, color)]
+            }),
+            ("a wallpaper below a caret", false, &|frame| {
+                vec![image(window, tile, 1.0), caret(frame)]
+            }),
+        ];
+        for (name, keeps, layers) in cases {
+            redraw_changes(&mut renderer, &scene([]))?;
+            for frame in 0..5 {
+                let scene = scene(layers(frame));
+                let (partial, full) = partial_and_full(&mut renderer, &scene)?;
+                assert!(partial == full, "frame {frame} of {name} differs");
+            }
+            assert_eq!(keeps_layers(&renderer), keeps, "{name}");
+        }
+        Ok(())
     }
 
     #[test]

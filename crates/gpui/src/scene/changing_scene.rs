@@ -39,6 +39,11 @@ impl ChangingScene {
 
     /// Adds, removes, replaces or reorders a few primitives and paints them.
     pub fn next_frame(&mut self) -> Scene {
+        self.next_frame_above([])
+    }
+
+    /// Paints the next frame on top of `layers`.
+    pub fn next_frame_above(&mut self, layers: impl IntoIterator<Item = Primitive>) -> Scene {
         let Self {
             random,
             tile,
@@ -63,8 +68,8 @@ impl ChangingScene {
             }
         }
         let mut scene = Scene::default();
-        for primitive in primitives {
-            scene.insert_primitive(primitive.clone());
+        for primitive in layers.into_iter().chain(primitives.iter().cloned()) {
+            scene.insert_primitive(primitive);
         }
         scene.finish();
         scene
