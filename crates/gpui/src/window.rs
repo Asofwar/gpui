@@ -923,6 +923,8 @@ pub(crate) struct TooltipRequest {
 pub(crate) struct ElementIdStack {
     ids: SmallVec<[ElementId; 32]>,
     hashes: SmallVec<[PathHash; 32]>,
+    /// The list row being laid out: how many ids are above it, and its layout scope.
+    row: Option<(usize, PathHash)>,
 }
 
 impl ElementIdStack {
@@ -944,6 +946,15 @@ impl ElementIdStack {
     /// The hash of the whole path on the stack.
     fn hash(&self) -> PathHash {
         self.hashes.last().copied().unwrap_or(PathHash::EMPTY)
+    }
+
+    /// The scope of layout nodes requested now. Elements without an id share the scope of the
+    /// closest id or list row above them.
+    fn layout_scope(&self) -> PathHash {
+        match self.row {
+            Some((depth, scope)) if depth == self.ids.len() => scope,
+            _ => self.hash(),
+        }
     }
 
     pub(crate) fn global_id(&self) -> GlobalElementId {
@@ -7423,6 +7434,41 @@ impl Window {
         self.request_layout_with_style(&style, children, cx)
     }
 
+    /// Lays out the row of a list in a scope of its own, so that it keeps its layout nodes when the
+    /// rows before it change. Unlike an element id, this doesn't affect element state.
+    pub(crate) fn with_layout_row<R>(
+        &mut self,
+        index: usize,
+        f: impl FnOnce(&mut Self) -> R,
+    ) -> R {
+        let ids = &mut self.element_id_stack;
+        let row = (ids.len(), ids.layout_scope().extend_with_row(index));
+        let previous = ids.row.replace(row);
+        let result = f(self);
+        self.element_id_stack.row = previous;
+        result
+    }
+
+    /// Calls the provided closure below the type name of a stateless component. These names aren't
+    /// unique, so the layout scope of a component in a list row stays within that row.
+    pub(crate) fn with_component_name<R>(
+        &mut self,
+        name: &'static str,
+        f: impl FnOnce(&mut Self) -> R,
+    ) -> R {
+        let id = ElementId::from(name);
+        let ids = &mut self.element_id_stack;
+        let previous = ids.row;
+        if let Some((depth, scope)) = previous
+            && depth == ids.len()
+        {
+            ids.row = Some((depth + 1, scope.extend(&id)));
+        }
+        let result = self.with_id(id, f);
+        self.element_id_stack.row = previous;
+        result
+    }
+
     /// Like [`Self::request_layout`], for callers that go on using the style.
     pub(crate) fn request_layout_with_style<'a>(
         &mut self,
@@ -7439,7 +7485,7 @@ impl Window {
 
         let scope = self
             .element_id_stack
-            .hash()
+            .layout_scope()
             .mix_depth(self.rendered_frame.records.depth());
         let layout_engine = self.layout_engine.as_mut().unwrap();
         let scopes_before = layout_engine.requested_scope_count();
@@ -7541,7 +7587,7 @@ impl Window {
         let scale_factor = self.scale_factor();
         let scope = self
             .element_id_stack
-            .hash()
+            .layout_scope()
             .mix_depth(self.rendered_frame.records.depth());
         let layout_engine = self.layout_engine.as_mut().unwrap();
         let scopes_before = layout_engine.requested_scope_count();

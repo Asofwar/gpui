@@ -1038,6 +1038,18 @@ fn replace_item_range(
     result
 }
 
+fn layout_row(
+    element: &mut AnyElement,
+    index: usize,
+    available_space: Size<AvailableSpace>,
+    window: &mut Window,
+    cx: &mut App,
+) -> Size<Pixels> {
+    window.with_layout_row(index, |window| {
+        element.layout_as_root(available_space, window, cx)
+    })
+}
+
 impl StateInner {
     fn max_scroll_offset(&self) -> Pixels {
         let bounds = self.last_layout_bounds.unwrap_or_default();
@@ -1543,7 +1555,8 @@ impl StateInner {
                 let text_start = (visible_height >= available_height)
                     .then(|| window.text_system().layout_index());
                 let mut element = render_item(item_index, window, cx);
-                let element_size = element.layout_as_root(available_item_space, window, cx);
+                let element_size =
+                    layout_row(&mut element, item_index, available_item_space, window, cx);
                 if let Some(text_start) = text_start {
                     let text = window.text_system().hold_layouts(text_start);
                     self.overdraw_text.borrow_mut().insert(item_index, text);
@@ -1620,7 +1633,8 @@ impl StateInner {
                 if let Some(item) = cursor.item() {
                     let item_index = cursor.start().0;
                     let mut element = render_item(item_index, window, cx);
-                    let element_size = element.layout_as_root(available_item_space, window, cx);
+                    let element_size =
+                        layout_row(&mut element, item_index, available_item_space, window, cx);
                     let ready = self.is_item_ready(item_index, cx);
                     provisional |= !ready;
                     backfill -= element_size.height;
@@ -1709,7 +1723,8 @@ impl StateInner {
                 let Some(item) = cursor.item() else { break };
                 let item_index = cursor.start().0;
                 let mut element = render_item(item_index, window, cx);
-                let element_size = element.layout_as_root(available_item_space, window, cx);
+                let element_size =
+                    layout_row(&mut element, item_index, available_item_space, window, cx);
                 let ready = self.is_item_ready(item_index, cx);
                 leading_overdraw += element_size.height;
                 max_item_width = max_item_width.max(element_size.width);
@@ -1734,7 +1749,8 @@ impl StateInner {
                         let item_index = cursor.start().0;
                         let text_start = window.text_system().layout_index();
                         let mut element = render_item(item_index, window, cx);
-                        let size = element.layout_as_root(available_item_space, window, cx);
+                        let size =
+                            layout_row(&mut element, item_index, available_item_space, window, cx);
                         let text = window.text_system().hold_layouts(text_start);
                         self.overdraw_text.borrow_mut().insert(item_index, text);
                         size
@@ -1778,7 +1794,7 @@ impl StateInner {
         // in list order, which the accessibility tree and the tab order follow.
         if !rendered_focused_item && let Some(index) = self.focused_item_index(window, cx) {
             let mut element = render_item(index, window, cx);
-            let size = element.layout_as_root(available_item_space, window, cx);
+            let size = layout_row(&mut element, index, available_item_space, window, cx);
             let item = ItemLayout {
                 index,
                 element,
@@ -1873,7 +1889,9 @@ impl StateInner {
                     };
                     window.with_content_mask(Some(ContentMask { bounds }), |window| {
                         window.with_content_clip(border_clip, |window| {
-                            item.element.prepaint_at(item_origin, window, cx);
+                            window.with_layout_row(item.index, |window| {
+                                item.element.prepaint_at(item_origin, window, cx);
+                            });
                         });
                     });
 
