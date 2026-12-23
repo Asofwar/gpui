@@ -749,7 +749,7 @@ fn styled_reflow(case: &&str, cx: &mut BenchAppContext) {
     cx.bench_iter(|_| batch());
 }
 
-#[gpui::bench(inputs = ["single", "short", "decorated", "mixed-scripts", "mixed-fonts"], input_name = "styled_line", group = "LineLayout")]
+#[gpui::bench(inputs = ["single", "short", "decorated", "mixed-scripts", "mixed-fonts", "cyrillic", "accented"], input_name = "styled_line", group = "LineLayout")]
 fn styled_line(case: &&str, cx: &mut BenchAppContext) {
     let system = gpui_platform::current_text_system();
     let [regular, italic] = styled_fonts(system.as_ref());
@@ -759,6 +759,8 @@ fn styled_line(case: &&str, cx: &mut BenchAppContext) {
         "decorated" => ("abcdefgh", 400),
         "mixed-scripts" => ("café مرحبا 中文 👋 ", 64),
         "mixed-fonts" => ("abcdefgh", 64),
+        "cyrillic" => ("привет, ", 8),
+        "accented" => ("déjà vu ", 8),
         _ => unreachable!(),
     };
     let text = span.repeat(count);
