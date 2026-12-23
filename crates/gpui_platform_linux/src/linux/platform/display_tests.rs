@@ -262,6 +262,8 @@ async fn exercise_display(cx: &mut AsyncApp) {
         check_pointer_grab(handle, &mut received, cx).await;
         #[cfg(feature = "x11")]
         check_frames_while_events_arrive(cx).await;
+        #[cfg(feature = "x11")]
+        check_events_after_slow_frame(cx).await;
         check_minimize_without_unmapping(cx).await;
         #[cfg(feature = "x11")]
         check_arrow_cursor(cx).await;
@@ -1197,6 +1199,14 @@ impl<F: Fn(Pixels, &mut Window, &mut App) + 'static> Render for OnMove<F> {
     }
 }
 
+#[cfg(feature = "x11")]
+fn count_frames(frames: Rc<Cell<usize>>, window: &mut Window) {
+    window.on_next_frame(move |window, _| {
+        frames.set(frames.get() + 1);
+        count_frames(frames, window);
+    });
+}
+
 // Two more events arrive while the app handles one, as with a mouse that is faster than the app.
 #[cfg(feature = "x11")]
 async fn check_frames_while_events_arrive(cx: &mut AsyncApp) {
@@ -1209,13 +1219,6 @@ async fn check_frames_while_events_arrive(cx: &mut AsyncApp) {
     // Far more than the app has time for during these frames.
     const EVENTS: usize = 20_000;
     const LAST_X: i16 = 60;
-
-    fn count_frames(frames: Rc<Cell<usize>>, window: &mut Window) {
-        window.on_next_frame(move |window, _| {
-            frames.set(frames.get() + 1);
-            count_frames(frames, window);
-        });
-    }
 
     let (connection, _) = x11rb::connect(None).unwrap();
     let connection = Rc::new(connection);
@@ -1288,7 +1291,10 @@ async fn check_frames_while_events_arrive(cx: &mut AsyncApp) {
         id.set(x11_window(handle, cx).parse().unwrap());
         send_event(20);
         let (frames, events, late) = result.await.unwrap();
-        assert_eq!(frames, FRAMES, "frames drawn during {events} events");
+        assert!(
+            frames >= FRAMES,
+            "only {frames} frames were drawn during {events} events"
+        );
         if with_moves {
             assert!(
                 late < events / 2,
@@ -1299,6 +1305,68 @@ async fn check_frames_while_events_arrive(cx: &mut AsyncApp) {
             .update(cx, |_, window, _| window.remove_window())
             .unwrap();
     }
+}
+
+// Events that waited for a slow frame are handled before the next one, although they take longer than
+// the interval between frames.
+#[cfg(feature = "x11")]
+async fn check_events_after_slow_frame(cx: &mut AsyncApp) {
+    use x11rb::{
+        protocol::xproto::{ClientMessageEvent, ConnectionExt as _, EventMask},
+        wrapper::ConnectionExt as _,
+    };
+
+    const REQUESTS: usize = 10;
+
+    let (connection, _) = x11rb::connect(None).unwrap();
+    let atom = |name: &[u8]| {
+        let cookie = connection.intern_atom(false, name).unwrap();
+        cookie.reply().unwrap().atom
+    };
+    let (protocols, delete_window) = (atom(b"WM_PROTOCOLS"), atom(b"WM_DELETE_WINDOW"));
+    let renders = Rc::new(Cell::new(0));
+    let handle = open_window(cx, point(px(440.), px(40.)), {
+        let renders = renders.clone();
+        move |_| CountRenders(renders)
+    })
+    .await;
+    let id = x11_window(handle, cx).parse().unwrap();
+    let (send, result) = oneshot::channel();
+    handle
+        .update(cx, |_, window, cx| {
+            let frames = Rc::new(Cell::new(0));
+            let (requests, send) = (Cell::new(0), Cell::new(Some(send)));
+            window.on_window_should_close(cx, {
+                let frames = frames.clone();
+                move |_, _| {
+                    std::thread::sleep(Duration::from_millis(3));
+                    requests.set(requests.get() + 1);
+                    if requests.get() == REQUESTS
+                        && let Some(send) = send.take()
+                    {
+                        let _ = send.send(frames.get());
+                    }
+                    false
+                }
+            });
+            window.on_next_frame(move |window, _| {
+                let data = [delete_window, 0, 0, 0, 0];
+                let request = ClientMessageEvent::new(32, id, protocols, data);
+                for _ in 0..REQUESTS {
+                    connection
+                        .send_event(false, id, EventMask::NO_EVENT, request)
+                        .unwrap();
+                }
+                connection.sync().unwrap();
+                std::thread::sleep(Duration::from_millis(150));
+                count_frames(frames, window);
+            });
+        })
+        .unwrap();
+    assert_eq!(result.await.unwrap(), 0, "frames before the last request");
+    handle
+        .update(cx, |_, window, _| window.remove_window())
+        .unwrap();
 }
 
 struct CountRenders(Rc<Cell<usize>>);

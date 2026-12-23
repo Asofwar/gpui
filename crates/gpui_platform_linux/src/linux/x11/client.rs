@@ -72,12 +72,15 @@ use gpui::{
 };
 use gpui_renderer_wgpu::{CompositorGpuHint, GpuContext};
 
-/// How long the waiting events are handled before frames, timers and tasks get their turn.
-///
-/// Pointer moves that wait in a row for longer than this are skipped, except for the last one, so
-/// that an app that is slower than the mouse doesn't fall further behind. An app that keeps up gets
-/// the whole path of the pointer, even if a slow frame held it up.
-const MAX_EVENT_HANDLING: Duration = Duration::from_millis(2);
+/// How long the waiting events are handled before frames, timers and tasks get their turn. After a
+/// frame that took longer, events get as much time as the frame, so that slow frames don't hold them
+/// back.
+const MIN_EVENT_TIME: Duration = Duration::from_millis(2);
+
+/// How long each of the pointer moves that wait in a row is handled. After that, only the last one
+/// is, so that an app that is slower than the mouse doesn't fall further behind. An app that keeps up
+/// gets the whole path of the pointer, even if a slow frame held it up.
+const MAX_MOVE_TIME: Duration = Duration::from_millis(2);
 
 /// Value for DeviceId parameters which selects all devices.
 pub(crate) const XINPUT_ALL_DEVICES: xinput::DeviceId = 0;
@@ -246,6 +249,8 @@ pub(crate) struct X11ClientState {
     waiting_events: VecDeque<Event>,
     /// Wakes the loop for `waiting_events`, which are no longer in the connection's socket.
     waiting_events_ping: calloop::ping::Ping,
+    /// How long the frames since the last events took.
+    frame_time: Duration,
     /// The environment this connection was made in, without its activation token.
     graphical_environment: GraphicalEnvironment,
 
@@ -620,6 +625,7 @@ impl X11Connection {
                 registrations: Vec::new(),
                 waiting_events: VecDeque::new(),
                 waiting_events_ping,
+                frame_time: Duration::ZERO,
                 graphical_environment: GraphicalEnvironment {
                     activation_token: None,
                     ..environment.clone()
@@ -811,9 +817,9 @@ impl X11Client {
         self.0.borrow().graphical_environment.clone()
     }
 
-    /// Handles the events that are waiting, for about [`MAX_EVENT_HANDLING`]. The rest and those that
-    /// arrive meanwhile are left to the next turn of the loop. Otherwise a mouse that moves faster than
-    /// the app handles its moves would hold back frames, timers and tasks until it stops.
+    /// Handles the events that are waiting, for a limited time. The rest and those that arrive
+    /// meanwhile are left to the next turn of the loop. Otherwise a mouse that moves faster than the
+    /// app handles its moves would hold back frames, timers and tasks until it stops.
     fn process_x11_events(&self, xcb_connection: &XCBConnection) -> Result<(), EventHandlerError> {
         let mut events = Vec::new();
         let mut windows_to_refresh = FxHashSet::default();
@@ -887,13 +893,15 @@ impl X11Client {
             return Ok(());
         }
 
+        let frame_time = mem::take(&mut self.0.borrow_mut().frame_time);
+        let event_time = MIN_EVENT_TIME.max(frame_time);
         let started = Instant::now();
         let mut moving_since = None;
         let mut events = VecDeque::from(events);
         while let Some(event) = events.pop_front() {
             if let Event::XinputMotion(motion) = &event {
                 let moving_since = moving_since.get_or_insert_with(Instant::now);
-                if moving_since.elapsed() >= MAX_EVENT_HANDLING
+                if moving_since.elapsed() >= MAX_MOVE_TIME
                     && let Some(Event::XinputMotion(next)) = events.front()
                     && is_superseded(motion, next, &self.0.borrow().pointer_device_states)
                 {
@@ -902,7 +910,7 @@ impl X11Client {
             } else {
                 moving_since = None;
             }
-            if started.elapsed() >= MAX_EVENT_HANDLING {
+            if started.elapsed() >= event_time {
                 events.push_front(event);
                 self.0.borrow_mut().waiting_events = events;
                 break;
@@ -2644,12 +2652,14 @@ impl X11ClientState {
                         if let Some(window) = state.windows.get_mut(&x_window) {
                             let window = window.window.clone();
                             drop(state);
+                            let started = Instant::now();
                             window.refresh(RequestFrameOptions {
                                 require_presentation: false,
                                 force_render: false,
                                 signal_at: PlatformFrameSignal::capture(|| instant),
                                 signal_source: FrameRequestSource::LocalSchedule,
                             });
+                            client.0.borrow_mut().frame_time += started.elapsed();
                         }
                         xcb_connection
                     };
