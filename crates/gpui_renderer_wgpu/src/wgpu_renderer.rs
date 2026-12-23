@@ -137,6 +137,7 @@ impl PipelineMask {
     const SUBPIXEL_SPRITES: Self = Self(1 << 8);
     const POLY_SPRITES: Self = Self(1 << 9);
     const OPAQUE_GRADIENTS: Self = Self(1 << 10);
+    const CLEAR_DEPTH: Self = Self(1 << 11);
 
     const MAIN_SHADERS: Self = Self(
         Self::QUADS.0
@@ -148,7 +149,8 @@ impl PipelineMask {
             | Self::MONO_SPRITES.0
             | Self::POLY_SPRITES.0,
     );
-    const CLEAR_SHADERS: Self = Self(Self::CLEAR_OPAQUE.0 | Self::CLEAR_TRANSPARENT.0);
+    const CLEAR_SHADERS: Self =
+        Self(Self::CLEAR_OPAQUE.0 | Self::CLEAR_TRANSPARENT.0 | Self::CLEAR_DEPTH.0);
 
     const fn is_empty(self) -> bool {
         self.0 == 0
@@ -209,6 +211,7 @@ struct WgpuPipelines {
     opaque_gradients: Option<wgpu::RenderPipeline>,
     clear_opaque: Option<wgpu::RenderPipeline>,
     clear_transparent: Option<wgpu::RenderPipeline>,
+    clear_depth: Option<wgpu::RenderPipeline>,
     shadows: Option<wgpu::RenderPipeline>,
     path_tiles: Option<wgpu::RenderPipeline>,
     underlines: Option<wgpu::RenderPipeline>,
@@ -277,7 +280,7 @@ struct InstanceBindings {
     quad_range: Range<usize>,
     shadows: InstanceBinding,
     path_tiles: PathTileBinding,
-    // При нескольких областях геометрия загружается один раз для всех проходов.
+    // При нескольких областях геометрия загружается один раз для всех областей.
     shared_paths: Option<Vec<bool>>,
     underlines: InstanceBinding,
     monochrome_sprites: InstanceBinding,
@@ -1349,6 +1352,7 @@ impl WgpuPipelines {
             opaque_gradients: None,
             clear_opaque: None,
             clear_transparent: None,
+            clear_depth: None,
             shadows: None,
             path_tiles: None,
             underlines: None,
@@ -1739,7 +1743,15 @@ impl WgpuPipelines {
                 blend: None,
                 write_mask: wgpu::ColorWrites::ALL,
             };
-            let make_clear = |label: &'static str, entry_point: &str| {
+            let make_clear = |label: &'static str, entry_point: &str, clears_depth: bool| {
+                let clear_target = wgpu::ColorTargetState {
+                    write_mask: if clears_depth {
+                        wgpu::ColorWrites::empty()
+                    } else {
+                        wgpu::ColorWrites::ALL
+                    },
+                    ..clear_target.clone()
+                };
                 shared.get_or_create(pipeline_key(label, &clear_target), || {
                     device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
                         label: Some(label),
@@ -1762,8 +1774,12 @@ impl WgpuPipelines {
                         },
                         depth_stencil: Some(wgpu::DepthStencilState {
                             format: depth_format,
-                            depth_write_enabled: Some(false),
-                            depth_compare: Some(wgpu::CompareFunction::GreaterEqual),
+                            depth_write_enabled: Some(clears_depth),
+                            depth_compare: Some(if clears_depth {
+                                wgpu::CompareFunction::Always
+                            } else {
+                                wgpu::CompareFunction::GreaterEqual
+                            }),
                             stencil: wgpu::StencilState::default(),
                             bias: wgpu::DepthBiasState::default(),
                         }),
@@ -1773,14 +1789,22 @@ impl WgpuPipelines {
                     })
                 })
             };
+            if missing.contains(PipelineMask::CLEAR_DEPTH) {
+                self.clear_depth = Some(make_clear("clear_depth", "fs_clear_opaque", true));
+                self.compiled = self.compiled.union(PipelineMask::CLEAR_DEPTH);
+                compiled_count += 1;
+            }
             if missing.contains(PipelineMask::CLEAR_OPAQUE) {
-                self.clear_opaque = Some(make_clear("clear_rect_opaque", "fs_clear_opaque"));
+                self.clear_opaque = Some(make_clear("clear_rect_opaque", "fs_clear_opaque", false));
                 self.compiled = self.compiled.union(PipelineMask::CLEAR_OPAQUE);
                 compiled_count += 1;
             }
             if missing.contains(PipelineMask::CLEAR_TRANSPARENT) {
-                self.clear_transparent =
-                    Some(make_clear("clear_rect_transparent", "fs_clear_transparent"));
+                self.clear_transparent = Some(make_clear(
+                    "clear_rect_transparent",
+                    "fs_clear_transparent",
+                    false,
+                ));
                 self.compiled = self.compiled.union(PipelineMask::CLEAR_TRANSPARENT);
                 compiled_count += 1;
             }
@@ -2132,6 +2156,7 @@ impl WgpuRendererCore {
             ],
         });
         let max_texture_size = device.limits().max_texture_dimension_2d;
+        let adapter_info = context.adapter.get_info();
 
         Self {
             custom: Default::default(),
@@ -2166,8 +2191,10 @@ impl WgpuRendererCore {
             is_bgr: false,
             gamma_dirty: true,
             dual_source_blending,
-            transient_attachments: context.supports_transient_attachments(),
-            adapter_info: context.adapter.get_info(),
+            // A processor has no tile memory to save, and partial redraws keep the depth texture there.
+            transient_attachments: context.supports_transient_attachments()
+                && adapter_info.device_type != wgpu::DeviceType::Cpu,
+            adapter_info,
             depth_texture: None,
             kept_frame: None,
             damage: FrameDamage::default(),
@@ -2448,22 +2475,20 @@ impl WgpuRendererCore {
             effects_on,
             reads_frame.then_some(frame_texture),
         );
-        for scissor in scissors {
-            self.encode_scene(
-                &mut encoder,
-                scene,
-                &instance_bindings,
-                frame_texture,
-                frame_view,
-                &depth_view,
-                size,
-                depth_scale,
-                clear_color,
-                effects_on,
-                scissor,
-                &mut queries,
-            )?;
-        }
+        self.encode_scene(
+            &mut encoder,
+            scene,
+            &instance_bindings,
+            frame_texture,
+            frame_view,
+            &depth_view,
+            size,
+            depth_scale,
+            clear_color,
+            effects_on,
+            &scissors,
+            &mut queries,
+        )?;
         if let Some(target) = copy_to {
             encoder.copy_texture_to_texture(
                 frame_texture.as_image_copy(),
@@ -2478,7 +2503,9 @@ impl WgpuRendererCore {
             .submit(std::iter::once(encoder.finish())))
     }
 
-    /// Draws the part of `scene` in `scissor`, or all of it.
+    /// Draws the parts of `scene` in `scissors`, which don't overlap, or all of it.
+    ///
+    /// They share a pass where no effect interrupts it, because starting one is expensive on a processor.
     fn encode_scene(
         &mut self,
         encoder: &mut wgpu::CommandEncoder,
@@ -2491,42 +2518,29 @@ impl WgpuRendererCore {
         depth_scale: f32,
         clear_color: wgpu::Color,
         effects_on: bool,
-        scissor: Option<Scissor>,
+        scissors: &[Option<Scissor>],
         queries: &mut Option<&mut (dyn FrameQueries + 'static)>,
     ) -> Result<()> {
-        // A pass draws only its own opaque quads ahead of the rest, so that no effect sees a quad that belongs
-        // above it. These are the ends of those ranges, one for each effect.
-        let runs_effect = |custom: &gpui::PaintCustom| {
-            effects_on
-                && custom.effect().is_some_and(|placed| {
-                    effect::effect_scissor_in(placed, size, scissor).is_some()
-                })
-        };
-        let mut effect_quads = scene
-            .customs
-            .iter()
-            .filter(|custom| runs_effect(custom))
-            .map(|custom| {
-                scene
-                    .quads
-                    .partition_point(|quad| quad.order <= custom.order)
-            });
-        let mut painted = effect_quads.next().unwrap_or(scene.quads.len());
-
-        let damage_rect = scissor.map(DamageRect::from_scissor);
-        let compacted = self.instance_scratch.active;
-        let instance_damage = if instance_bindings.single_scissor {
-            None
+        if scissors.is_empty() {
+            return Ok(());
+        }
+        let partial = scissors.iter().all(Option::is_some);
+        let keeps_depth = !self.transient_attachments;
+        let clears_parts = keeps_depth && is_small_part(scissors, size);
+        let depth_store = if keeps_depth {
+            wgpu::StoreOp::Store
         } else {
-            damage_rect
+            wgpu::StoreOp::Discard
         };
-
-        let needed_pipelines = self.resources.pipelines.needed_for_frame(
+        let mut needed_pipelines = self.resources.pipelines.needed_for_frame(
             scene,
             instance_bindings.path_tiles.tiles.bind_group.is_some(),
-            scissor.is_some(),
+            partial,
             clear_color,
         );
+        if clears_parts {
+            needed_pipelines = needed_pipelines.union(PipelineMask::CLEAR_DEPTH);
+        }
         let compiled_pipelines = self.resources.pipelines.ensure(
             &self.resources.device,
             &self.resources.bind_group_layouts,
@@ -2541,15 +2555,63 @@ impl WgpuRendererCore {
         #[cfg(not(test))]
         let _ = compiled_pipelines;
 
-        {
-            let color_load = if scissor.is_some() {
-                wgpu::LoadOp::Load
-            } else {
-                wgpu::LoadOp::Clear(clear_color)
+        let color_load = if partial {
+            wgpu::LoadOp::Load
+        } else {
+            wgpu::LoadOp::Clear(clear_color)
+        };
+        let mut pass = begin_scene_pass(
+            encoder,
+            frame_view,
+            depth_view,
+            color_load,
+            wgpu::Operations {
+                load: if clears_parts {
+                    wgpu::LoadOp::Load
+                } else {
+                    wgpu::LoadOp::Clear(0.0)
+                },
+                store: depth_store,
+            },
+            queries,
+        );
+        for &scissor in scissors {
+            // A pass draws only its own opaque quads ahead of the rest, so that no effect sees a quad that belongs
+            // above it. These are the ends of those ranges, one for each effect.
+            let runs_effect = |custom: &gpui::PaintCustom| {
+                effects_on
+                    && custom.effect().is_some_and(|placed| {
+                        effect::effect_scissor_in(placed, size, scissor).is_some()
+                    })
             };
-            let mut pass = begin_scene_pass(encoder, frame_view, depth_view, color_load, queries);
+            let mut effect_quads = scene
+                .customs
+                .iter()
+                .filter(|custom| runs_effect(custom))
+                .map(|custom| {
+                    scene
+                        .quads
+                        .partition_point(|quad| quad.order <= custom.order)
+                });
+            let mut painted = effect_quads.next().unwrap_or(scene.quads.len());
+
+            let damage_rect = scissor.map(DamageRect::from_scissor);
+            let compacted = self.instance_scratch.active;
+            let instance_damage = if instance_bindings.single_scissor {
+                None
+            } else {
+                damage_rect
+            };
+
+            let viewport_width = size.width.0 as f32;
+            let viewport_height = size.height.0 as f32;
             if let Some((x, y, w, h)) = scissor {
                 pass.set_scissor_rect(x, y, w, h);
+                // The part before this one ended at the depth of its last batch.
+                pass.set_viewport(0.0, 0.0, viewport_width, viewport_height, 0.0, 1.0);
+            }
+            if clears_parts {
+                self.clear_depth(&mut pass);
             }
             pass.set_bind_group(0, &self.resources().globals_bind_group, &[]);
             self.draw_opaque_quads(
@@ -2584,8 +2646,6 @@ impl WgpuRendererCore {
                 pass.set_bind_group(0, &self.resources().globals_bind_group, &[]);
             }
 
-            let viewport_width = size.width.0 as f32;
-            let viewport_height = size.height.0 as f32;
             let mut quad_cursor: u32 = 0;
             let mut path_tile_cursor = 0;
             let mut last_depth: Option<(f32, f32)> = None;
@@ -2887,6 +2947,15 @@ impl WgpuRendererCore {
                                 frame_view,
                                 depth_view,
                                 wgpu::LoadOp::Load,
+                                // What follows is above all quads that the last pass drew.
+                                wgpu::Operations {
+                                    load: if keeps_depth {
+                                        wgpu::LoadOp::Load
+                                    } else {
+                                        wgpu::LoadOp::Clear(0.0)
+                                    },
+                                    store: depth_store,
+                                },
                                 queries,
                             );
                             if let Some((x, y, w, h)) = scissor {
@@ -2914,9 +2983,16 @@ impl WgpuRendererCore {
                     PrimitiveBatch::NativeViews(_) => {}
                 }
             }
-            end_scene_pass(pass, queries);
         }
+        end_scene_pass(pass, queries);
         Ok(())
+    }
+
+    /// Clears the depth inside the scissor of `pass`.
+    fn clear_depth(&self, pass: &mut wgpu::RenderPass<'_>) {
+        let pipeline = self.resources().pipelines.clear_depth.as_ref();
+        pass.set_pipeline(pipeline.expect("clear_depth pipeline compiled"));
+        pass.draw(0..4, 0..1);
     }
 
     /// Draws the opaque ones of `quads[range]`, front to back.
@@ -4518,12 +4594,13 @@ impl gpui::PlatformHeadlessRenderer for WgpuHeadlessRenderer {
     }
 }
 
-/// Starts a render pass of the scene, with a cleared depth buffer.
+/// Starts a render pass of the scene.
 fn begin_scene_pass<'a>(
     encoder: &'a mut wgpu::CommandEncoder,
     frame_view: &wgpu::TextureView,
     depth_view: &wgpu::TextureView,
     load: wgpu::LoadOp<wgpu::Color>,
+    depth_ops: wgpu::Operations<f32>,
     queries: &mut Option<&mut (dyn FrameQueries + 'static)>,
 ) -> wgpu::RenderPass<'a> {
     let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
@@ -4542,10 +4619,7 @@ fn begin_scene_pass<'a>(
         })],
         depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
             view: depth_view,
-            depth_ops: Some(wgpu::Operations {
-                load: wgpu::LoadOp::Clear(0.0),
-                store: wgpu::StoreOp::Discard,
-            }),
+            depth_ops: Some(depth_ops),
             stencil_ops: None,
         }),
         ..Default::default()
@@ -6498,6 +6572,90 @@ mod tests {
 
     #[cfg(not(target_family = "wasm"))]
     #[test]
+    fn wgpu_partial_redraw_draws_separate_regions_in_one_pass() -> anyhow::Result<()> {
+        #[derive(Default)]
+        struct PassCount(usize);
+
+        impl FrameQueries for PassCount {
+            fn timestamp_writes(&mut self) -> Option<wgpu::RenderPassTimestampWrites<'_>> {
+                None
+            }
+
+            fn pass_began(&mut self, _: &mut wgpu::RenderPass<'_>) {
+                self.0 += 1;
+            }
+
+            fn pass_ending(&mut self, _: &mut wgpu::RenderPass<'_>) {}
+        }
+
+        let make_scene = |color: gpui::Hsla, marks: usize| {
+            let mut scene = Scene::default();
+            scene.insert_primitive(test_quad(0., 0., 96., 160., gpui::white()));
+            for x in [4., 36., 68.] {
+                scene.insert_primitive(test_quad(x, 4., 20., 16., gpui::green()));
+                scene.insert_primitive(test_quad(x + 2., 6., 12., 12., color.opacity(0.5)));
+                let bounds = scaled_bounds(x, 10., 20., 3.);
+                scene.insert_primitive(Underline {
+                    order: 0,
+                    wave_thickness: 3.0.into(),
+                    bounds,
+                    content_mask: ContentMask { bounds },
+                    color: gpui::black(),
+                    thickness: 3.0.into(),
+                    wavy: Default::default(),
+                });
+                for mark in 0..marks {
+                    let side = 8. - mark as f32;
+                    scene.insert_primitive(test_quad(x + 8., 8., side, side, color));
+                }
+            }
+            scene.finish();
+            scene
+        };
+        let regions = [2, 34, 66].map(|x| {
+            Bounds::new(
+                Point::new(DevicePixels(x), DevicePixels(2)),
+                device_size(24, 20),
+            )
+        });
+        let scissors = redraw_scissors(Some(&regions), device_size(96, 160));
+        for (height, clears_parts) in [(24, false), (160, true)] {
+            let viewport = device_size(96, height);
+            assert_eq!(is_small_part(&scissors, viewport), clears_parts);
+            let mut renderer = WgpuHeadlessRenderer::new()?;
+            let mut before =
+                renderer.render_scene_to_image(&make_scene(gpui::red(), 1), viewport)?;
+            // The last scene has fewer quads, so the depth that the one before it left is in front of them.
+            for (color, marks) in [(gpui::blue(), 4), (gpui::red(), 3), (gpui::yellow(), 0)] {
+                let scene = make_scene(color, marks);
+                let target = renderer.render_target.as_ref().context("no target")?;
+                let mut passes = PassCount::default();
+                renderer.core.render_frame_damaged(
+                    &scene,
+                    &target.texture,
+                    &target.view,
+                    viewport,
+                    wgpu::Color::BLACK,
+                    Some(&regions),
+                    None,
+                    Some(&mut passes),
+                )?;
+                assert_eq!(passes.0, 1);
+                let partial = renderer.read_image()?;
+                let mut fresh = WgpuHeadlessRenderer::new()?;
+                let full = fresh.render_scene_to_image(&scene, viewport)?;
+                for x in [14, 46, 78] {
+                    assert_ne!(before.pixels()[9 * 96 + x], full.pixels()[9 * 96 + x]);
+                }
+                assert_images_within(&partial, &full, 0, "three regions in one pass");
+                before = full;
+            }
+        }
+        Ok(())
+    }
+
+    #[cfg(not(target_family = "wasm"))]
+    #[test]
     fn wgpu_partial_redraw_uploads_only_the_needed_sprite_range() -> anyhow::Result<()> {
         use gpui::{AtlasKey, PlatformAtlas as _, RenderSvgParams, TransformationMatrix};
 
@@ -7671,6 +7829,10 @@ fn fs_main() -> @location(0) vec4<f32> {
                     &frame_view,
                     &depth_view,
                     wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT),
+                    wgpu::Operations {
+                        load: wgpu::LoadOp::Clear(0.0),
+                        store: wgpu::StoreOp::Discard,
+                    },
                     &mut queries,
                 );
                 pass.set_bind_group(0, &self.core.resources().globals_bind_group, &[]);
@@ -7701,6 +7863,10 @@ fn fs_main() -> @location(0) vec4<f32> {
                     &frame_view,
                     &depth_view,
                     wgpu::LoadOp::Clear(clear_color),
+                    wgpu::Operations {
+                        load: wgpu::LoadOp::Clear(0.0),
+                        store: wgpu::StoreOp::Discard,
+                    },
                     &mut queries,
                 );
                 pass.set_bind_group(0, &self.core.resources().globals_bind_group, &[]);
@@ -7991,17 +8157,15 @@ fn fs_main() -> @location(0) vec4<f32> {
         );
         let compilations_before_damage = renderer.core.pipeline_compilations;
 
-        // Partial damage compiles only clear_opaque (not clear_transparent).
+        // Partial damage compiles only clear_opaque (not clear_transparent), and clear_depth where the depth is kept.
+        let clears = if renderer.core.transient_attachments {
+            PipelineMask::CLEAR_OPAQUE
+        } else {
+            PipelineMask::CLEAR_OPAQUE.union(PipelineMask::CLEAR_DEPTH)
+        };
         let damage = Bounds::new(Point::default(), device_size(16, 16));
         renderer.render_scene_damaged(&quad_scene, viewport, Some(damage))?;
-        assert!(
-            renderer
-                .core
-                .resources
-                .pipelines
-                .compiled
-                .contains(PipelineMask::CLEAR_OPAQUE)
-        );
+        assert!(renderer.core.resources.pipelines.compiled.contains(clears));
         assert!(
             !renderer
                 .core
@@ -8012,7 +8176,7 @@ fn fs_main() -> @location(0) vec4<f32> {
         );
         assert_eq!(
             renderer.core.pipeline_compilations,
-            compilations_before_damage + 1
+            compilations_before_damage + u64::from(clears.count())
         );
 
         // Transparent clear and non-dual-source subpixel fallback request the right pipelines.
@@ -8050,7 +8214,7 @@ fn fs_main() -> @location(0) vec4<f32> {
         }
         assert_eq!(
             renderer.core.pipeline_compilations,
-            compilations_before_damage + 1
+            compilations_before_damage + u64::from(clears.count())
         );
 
         assert_eq!(
@@ -9031,6 +9195,16 @@ fn redraw_scissors(
         return smallvec![None];
     }
     scissors.into_iter().map(Some).collect()
+}
+
+/// Whether clearing the depth of `scissors` alone costs less than clearing that of the whole frame.
+fn is_small_part(scissors: &[Option<Scissor>], size: Size<DevicePixels>) -> bool {
+    let whole = size.width.0 as u64 * size.height.0 as u64;
+    scissors
+        .iter()
+        .map(|scissor| scissor.map_or(whole, |(_, _, w, h)| u64::from(w) * u64::from(h)))
+        .sum::<u64>()
+        <= whole / 4
 }
 
 fn clamp_wgpu_scissor(
