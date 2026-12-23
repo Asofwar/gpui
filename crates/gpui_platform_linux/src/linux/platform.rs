@@ -118,7 +118,7 @@ pub(crate) struct LinuxCommon {
     power_mode_listener: Option<Task<()>>,
     /// Runs after each foreground runnable registered by [`LinuxCommon::register_sources`].
     ///
-    /// X11 uses this to handle events that a runnable's requests read into xcb's queue, where
+    /// X11 uses this to look for events that a runnable's requests read into xcb's queue, where
     /// they would not wake the event loop.
     pub(crate) after_runnable: Option<Rc<dyn Fn()>>,
 }
